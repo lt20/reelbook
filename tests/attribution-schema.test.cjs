@@ -22,8 +22,10 @@ const ORIGIN = "'^([a-z0-9-]{1,32}|[A-Za-z0-9_-]{22})$'";
 test('the section is the last one that defines a function, after the alert, the beta locks and the invitations it redefines', () => {
   assert.ok(start > -1);
   for (const s of ['-- Daily alert (L33)', '-- Invitations (P8 R12)', '-- Technique family (P8 R14)', '-- Session shares (P8 R11)']) assert.ok(start > sql.indexOf(s), s);
-  // what follows it (the glossary's table, P11 G1) defines no function: nothing redefines what this section redefined
-  assert.doesNotMatch(next > start ? sql.slice(next) : '', /create\s+(or\s+replace\s+)?function/i, 'no function after it');
+  // what follows it (the glossary's table, P11 G1; P10 slice 2's new functions) redefines nothing this section defines
+  const after = next > start ? sql.slice(next) : '';
+  for (const m of code.matchAll(/create\s+or\s+replace\s+function\s+public\.(\w+)\(/g))
+    assert.doesNotMatch(after, new RegExp(`create\\s+(or\\s+replace\\s+)?function\\s+public\\.${m[1]}\\(`), `${m[1]} not redefined after it`);
 });
 
 test('additive and idempotent: one nullable column, nothing dropped, deleted or inserted', () => {

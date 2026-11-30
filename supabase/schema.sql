@@ -212,6 +212,9 @@ create index if not exists sheets_tags_idx on public.sheets using gin (tags);
 -- fails; requests.note keeps the free-text detail. Written by `rb.py error --reason` (and later by the hosted
 -- processing). Added after the faceted library: re-run this whole file to create it (idempotent, additive: nothing
 -- else changes). A backend without it keeps working: the app reads every failure as « other » (Try again).
+-- 'too_long' (P10 slice 2, decision 18): a video over the length limit, refused by the hosted server before the
+-- download (worker_settle, section « P10 slice 2 » below); `rb.py` never writes it. Kept in this one check (not added
+-- later) so that a re-run of the whole file never meets a too_long row before the check that allows it.
 -- ---------------------------------------------------------------------------
 
 alter table public.requests add column if not exists reason text;
@@ -219,7 +222,7 @@ alter table public.requests drop constraint if exists requests_reason_check;
 alter table public.requests add constraint requests_reason_check
   check (reason in ('signin_required','quota','needs_computer',
                     'private','removed','restricted','not_video',
-                    'fetch_blocked','processing_failed','daily_cap','other'));
+                    'fetch_blocked','processing_failed','daily_cap','other','too_long'));
 
 -- ---------------------------------------------------------------------------
 -- Capture keys (L28): the iPhone shortcut (Share Sheet → Reelbook) sends a video link to the Edge Function
@@ -1649,3 +1652,1222 @@ grant select, insert, update, delete on public.glossary_passes to authenticated;
 -- Re-run this whole file (idempotent, additive). Current accounts and shares already made: nothing changes; the
 -- function without this right, or without this table, shares the session, sheets and photos as before.
 grant select, insert, update on public.glossary_words to service_role;
+
+-- ---------------------------------------------------------------------------
+-- P10 slice 2 — the server's access (lot S1; decisions 17, 22, 24, 25 and 26 of docs/audit-design/P10-hosted.md).
+-- The hosted worker makes the sheets of every served account without any user's session: it signs in as the Postgres
+-- role reelbook_worker (a JWT { role: "reelbook_worker", kid } signed by the project's owner; only that token is on the
+-- server) and reaches the data through the worker_* functions below and nothing else:
+--   worker_claim          takes the next queued link of a served account (one account after the other, and at most one
+--                         live lease per account), with a lease and an attempt id chosen by the worker; refuses past
+--                         the account's monthly videos, its spend of the day, the whole server's spend of the month
+--                         (worker_settings.month_cap_usd) and while worker_settings.paused is true;
+--   worker_heartbeat      keeps a live lease alive (an ended lease never comes back);
+--   worker_publish_begin  declares the sheet slugs whose photos the worker will upload, after the account's photo and
+--                         sheet room and the beta lock on photos: only then may it write there (worker_slugs);
+--   worker_publish        writes the sheets (and the session) in one piece, never over a slug the account already has
+--                         except the page a « Redo » is about, and that page only as the claim handed it (stale_page
+--                         when it changed since), closes the request and writes its cost;
+--   worker_settle         ends any other attempt (an error, a retry later, a video too long, a lease given back);
+--   worker_add_theme      adds a notebook to the account of a live lease, as `rb.py add-theme` does;
+--   worker_holds          the storage read check (<uid>/<slug>/img/<file>: the Redo page's folders from the claim on,
+--                         then the declared ones);
+--   worker_may_write      the storage insert and update check (the folders declared by an accepted worker_publish_begin
+--                         of this attempt, and only names of this attempt: « <the attempt's uuid>-<file> », so no file
+--                         the computer, the app or another attempt wrote is ever replaced).
+-- Every worker_* function checks the token's kid against worker_keys (revoking a key = setting its revoked_at), and the
+-- ones that take a request check that the attempt is that request's (bad_attempt otherwise, nothing written).
+-- Replayed with the same attempt id, worker_claim, worker_publish and worker_settle answer what they did the first time.
+-- Lease, attempt and counters live in request_claims, worker_slugs and processing_ledger, which no client reads or
+-- writes; requests (which the user may update) only gets its status, processed_at, slug, reason and note, as `rb.py`
+-- writes them. Lock order everywhere: the requests row, then its request_claims row, then the account's lock (the one of
+-- its quota), then the page's rows; worker_claim only tries the account's lock (a busy account waits for the next claim).
+-- A lease that ends without a word (a worker killed) gives the link back to the queue at the next claim, only when the
+-- request still shows that claim (status processing, processed_at = the claim's claimed_at): a link the computer, the
+-- user or `rb.py requeue-stuck` changed meanwhile is theirs. A link whose round of claims is spent (worker_settings.
+-- max_attempts) shows an error (reason other); the user's « Try again » opens a new round, twice at most (goal 6).
+-- Who is served (served(), decision 25): with a row in beta_settings, every confirmed account that is not exempt (the
+-- seat holders, as beta_accounts() counts them, and the accounts admitted through a share's invitation). Whatever
+-- beta_settings says, account_quotas.served decides for one account: true serves it (the owner's account, exempt, holds
+-- no seat), false never does; null follows the rule. Without the beta_settings row nobody else is served.
+-- What counts (decisions 17 and 26): a video the server published, in the calendar month (UTC); the first « Redo » of a
+-- page that exists, published over that same page, is free; each following one counts. account_quotas.
+-- max_videos_per_month (10 by default) is the limit.
+-- my_processing() tells the app; send_feedback() keeps the « Send feedback » form (feedback table).
+-- Added after the glossary: re-run this whole file to create it (idempotent, additive: nothing else changes).
+-- Current accounts: nothing changes for the app, the computer or `rb.py` (no column nor trigger is added to requests;
+-- its reason check only gains 'too_long', above). The tables start empty and no key exists: nothing is processed by
+-- the server until the owner adds a worker_keys row and the server holds the matching token.
+-- An own backend runs this section too: the role is created when the project allows it (a warning otherwise, and the
+-- worker's grants and storage policies are skipped); nothing calls these functions there.
+-- ---------------------------------------------------------------------------
+
+-- The monthly limit of one account (null in an older row: the default) and the serve override.
+alter table public.account_quotas add column if not exists max_videos_per_month int default 10 check (max_videos_per_month >= 0);
+alter table public.account_quotas add column if not exists served boolean;   -- null: the rule; true: served; false: never
+
+-- The server's settings: one row, made here once with the values of decision 25 and the coordinator's choices, then
+-- changed by the owner (update public.worker_settings set month_cap_usd = …). Without the row the server makes nothing.
+-- To stop the server: update public.worker_settings set paused = true. Never delete the row: a later replay of this
+-- file makes it again, with paused false. A replay inserts the row only when there is none and never touches paused.
+create table if not exists public.worker_settings (
+  id                  boolean primary key default true check (id),
+  month_cap_usd       numeric(10, 2) not null default 780 check (month_cap_usd >= 0),   -- the whole server, per calendar month (UTC)
+  account_day_cap_usd numeric(10, 2) not null default 3 check (account_day_cap_usd >= 0), -- one account, per day (UTC)
+  max_attempts        int not null default 4 check (max_attempts between 1 and 10),     -- claims of one link per round
+  paused              boolean not null default false,                                    -- true: the server takes no link
+  updated_at          timestamptz not null default now()
+);
+alter table public.worker_settings add column if not exists paused boolean not null default false;
+alter table public.worker_settings enable row level security;
+revoke all on public.worker_settings from anon, authenticated, service_role;
+insert into public.worker_settings (id) values (true) on conflict (id) do nothing;
+
+-- The keys the server may sign in with: the kid of each token the owner signed. Never the token nor the secret.
+create table if not exists public.worker_keys (
+  kid        text primary key check (kid ~ '^[A-Za-z0-9_-]{8,64}$'),
+  note       text,
+  created_at timestamptz not null default now(),
+  revoked_at timestamptz
+);
+alter table public.worker_keys enable row level security;
+revoke all on public.worker_keys from anon, authenticated, service_role;
+
+-- One row per request the server ever claimed: the attempt in progress (attempt, claimed_at, lease_until; lease_until is
+-- null once it ended), the claims of this round (attempts), when it may be claimed again (not_before), the folders the
+-- attempt may read (slugs: the « Redo » page's from the claim, then the declared ones), whether the server showed an
+-- error on the link (errored) and how many « Try again » opened a new round (manual_retries, 2 at most). request_id has
+-- no foreign key on purpose: the attempt keeps its account (user_id) when the link is removed while it is made.
+create table if not exists public.request_claims (
+  request_id     uuid primary key,
+  user_id        uuid not null references auth.users (id) on delete cascade,
+  attempt        uuid not null unique,
+  claimed_at     timestamptz not null,
+  lease_until    timestamptz,
+  attempts       int not null default 1 check (attempts >= 0),
+  not_before     timestamptz,
+  slugs          text[] not null default '{}',
+  errored        boolean not null default false,
+  manual_retries int not null default 0 check (manual_retries between 0 and 2),
+  page_hash      text                -- a « Redo »: the page as the claim handed it (p10_page_hash), null otherwise
+);
+alter table public.request_claims add column if not exists errored boolean not null default false;
+alter table public.request_claims add column if not exists page_hash text;
+alter table public.request_claims add column if not exists manual_retries int not null default 0 check (manual_retries between 0 and 2);
+create index if not exists request_claims_user_idx on public.request_claims (user_id, claimed_at);
+create index if not exists request_claims_lease_idx on public.request_claims (lease_until) where lease_until is not null;
+alter table public.request_claims enable row level security;
+revoke all on public.request_claims from anon, authenticated, service_role;
+
+-- The photo folders a worker_publish_begin accepted, with the request and the attempt that declared them last: the
+-- same link made again (a restart, the next attempt) finds its own files, and a folder no sheet uses is traced to its
+-- link (an orphan: a row here whose slug is no sheet of the account). Never read by a client.
+create table if not exists public.worker_slugs (
+  user_id     uuid not null references auth.users (id) on delete cascade,
+  slug        text not null,
+  request_id  uuid not null,
+  attempt     uuid not null,
+  declared_at timestamptz not null default now(),
+  primary key (user_id, slug)
+);
+alter table public.worker_slugs enable row level security;
+revoke all on public.worker_slugs from anon, authenticated, service_role;
+
+-- One row per attempt that ended (decision 21: the cost follow-up), whatever its outcome, with the answer the worker
+-- got (answer, given again to a replay). request_id has no foreign key on purpose: the cost stays when the link is
+-- removed. user_id is cleared when the account is deleted. cost_reported: the worker's cost is in (once).
+create table if not exists public.processing_ledger (
+  attempt       uuid primary key,
+  user_id       uuid references auth.users (id) on delete set null,
+  request_id    uuid,
+  at            timestamptz not null default now(),
+  outcome       text not null check (outcome in ('published', 'failed', 'retry', 'too_long', 'released', 'expired', 'lost')),
+  reason        text,
+  counted       boolean not null default false,        -- one of the account's videos of the month
+  usd           numeric(10, 4) not null default 0 check (usd >= 0),
+  calls         int check (calls >= 0),
+  seconds       numeric(10, 1) check (seconds >= 0),   -- the attempt's own time
+  duration_s    numeric(10, 1) check (duration_s >= 0),-- the video's length
+  platform      text,
+  kind          text not null default 'video' check (kind in ('video', 'glossary')),
+  redo          text,                                   -- a « Redo » published over its page: that page (requests.slug)
+  prompt        text,                                   -- the prompt's version
+  cost_reported boolean not null default false,
+  answer        jsonb
+);
+alter table public.processing_ledger add column if not exists cost_reported boolean not null default false;
+alter table public.processing_ledger add column if not exists answer jsonb;
+create index if not exists processing_ledger_at_idx on public.processing_ledger (at);
+create index if not exists processing_ledger_user_idx on public.processing_ledger (user_id, at);
+alter table public.processing_ledger enable row level security;
+revoke all on public.processing_ledger from anon, authenticated, service_role;
+
+-- « Send feedback » (decision 20): text, an optional screenshot (a data URL, at most about 1 MB) and what the app adds
+-- (page, version). Written only through send_feedback(); read by the owner. Deleted with the account.
+create table if not exists public.feedback (
+  id         uuid primary key default gen_random_uuid(),
+  user_id    uuid not null references auth.users (id) on delete cascade,
+  body       text not null check (char_length(body) between 1 and 4000),
+  shot       text check (char_length(shot) <= 1400000 and shot ~ '^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$'),
+  context    jsonb not null default '{}'::jsonb check (jsonb_typeof(context) = 'object' and octet_length(context::text) <= 4000),
+  created_at timestamptz not null default now()
+);
+create index if not exists feedback_user_idx on public.feedback (user_id, created_at);
+alter table public.feedback enable row level security;
+revoke all on public.feedback from anon, authenticated, service_role;
+
+-- The token's key: its role and a kid of worker_keys not revoked, or 42501 (PostgREST answers 403).
+create or replace function public.p10_worker_kid() returns text
+language plpgsql stable security definer set search_path = '' as $$
+declare c jsonb := auth.jwt();
+begin
+  if c->>'role' is distinct from 'reelbook_worker' or not exists
+     (select 1 from public.worker_keys w where w.kid = c->>'kid' and w.revoked_at is null) then
+    raise exception using errcode = '42501', message = 'worker: unknown or revoked key';
+  end if;
+  return c->>'kid';
+end $$;
+
+-- Who the server makes videos for (decision 25), see the head of this section.
+create or replace function public.served(uid uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select coalesce(q.served,
+    exists (select 1 from public.beta_settings b where b.id)
+    and exists (select 1 from auth.users u where u.id = uid
+                and (u.email_confirmed_at is not null or u.phone_confirmed_at is not null)
+                and (u.banned_until is null or u.banned_until <= now()))
+    and lower(coalesce(q.note, '')) not like 'exempt%')
+  from (select 1) as one left join public.account_quotas q on q.user_id = uid
+$$;
+
+-- The account's videos counted this month (UTC), and its limit.
+create or replace function public.p10_used(uid uuid) returns int
+language sql stable security definer set search_path = '' as $$
+  select count(*)::int from public.processing_ledger l
+  where l.user_id = uid and l.counted and l.at >= date_trunc('month', now() at time zone 'utc') at time zone 'utc'
+$$;
+
+create or replace function public.p10_limit(uid uuid) returns int
+language sql stable security definer set search_path = '' as $$
+  select coalesce(q.max_videos_per_month, 10) from (select 1) as one left join public.account_quotas q on q.user_id = uid
+$$;
+
+-- A slug the worker may use: a new one is [a-z0-9] words joined by « - » (80 characters at most) and never a route the
+-- app reads before a sheet's slug (app/index.html, route(): #settings, #welcome, #search, #demo, and a share's
+-- #s-<22 characters>); a slug of the page a « Redo » is about (p_own) may be any older one `rb.py` published
+-- (`old_squat`, `Ex.Two`, `équilibre`) that is a safe path component: not empty, 200 characters at most, no « / » nor
+-- « \ », no control character, no « .. », not « . ».
+create or replace function public.p10_slug_ok(x text, p_own text[]) returns boolean
+language sql immutable security definer set search_path = '' as $$
+  select x is not null and (
+    (length(x) <= 80 and x ~ '^[a-z0-9]+(-[a-z0-9]+)*$'
+     and x not in ('settings', 'welcome', 'search', 'demo') and x !~ '^s-[A-Za-z0-9_-]{22}$')
+    or (x = any (coalesce(p_own, '{}')) and length(x) between 1 and 200 and strpos(x, '/') = 0 and strpos(x, '\') = 0
+        and x !~ '[[:cntrl:]]' and strpos(x, '..') = 0 and x <> '.'))
+$$;
+
+-- The library of built-in notebooks of app/config.js (id, title, groups), as `rb.py add-theme` reads it: worker_add_theme
+-- adds one, p10_taken keeps their ids from new slugs (a sheet « strength » would open instead of the notebook: the
+-- router reads a sheet first). tests/p10-worker-schema.test.cjs checks this copy against the file.
+create or replace function public.p10_library() returns jsonb
+language sql immutable security definer set search_path = '' as $$
+  select '[
+    {"id": "strength", "title": "Strength", "groups": ["Shoulders", "Arms", "Abs", "Back", "Core", "Hips", "Knees", "Legs", "Mobility"]},
+    {"id": "yoga", "title": "Yoga & stretching", "groups": ["Back", "Hips", "Shoulders", "Legs", "Breathing", "Flows"]},
+    {"id": "fight", "title": "Fight techniques", "groups": ["Punches", "Kicks & knees", "Defense", "Clinch & grappling", "Footwork", "Bag & pads"]},
+    {"id": "kitesurf", "title": "Kitesurf", "groups": ["Kite control", "Water start", "Riding", "Transitions", "Jumps & tricks", "Safety"]},
+    {"id": "kitefoil", "title": "Kitefoil", "groups": ["Start", "Balance", "Carving", "Transitions", "Light wind", "Safety"]},
+    {"id": "wingfoil", "title": "Wingfoil", "groups": ["Wing handling", "Take-off", "Pumping", "Jibes & tacks", "Waves", "Safety"]},
+    {"id": "wakeboard", "title": "Wakeboard", "groups": ["Start", "Edging", "Jumps", "Grabs & spins", "Obstacles", "Falls"]},
+    {"id": "surf", "title": "Surfing", "groups": ["Paddling", "Take-off", "Turns", "Reading waves", "Fitness", "Safety"]},
+    {"id": "swim", "title": "Swimming", "groups": ["Freestyle", "Breaststroke", "Backstroke", "Butterfly", "Breathing", "Open water"]},
+    {"id": "run", "title": "Running", "groups": ["Form", "Drills", "Strength", "Sessions", "Recovery"]},
+    {"id": "bike", "title": "Cycling", "groups": ["Position", "Pedalling", "Climbing", "Descending", "Maintenance", "Sessions"]},
+    {"id": "hike", "title": "Hiking & trail", "groups": ["Uphill", "Downhill", "Poles", "Packing", "Nutrition"]},
+    {"id": "climb", "title": "Climbing & bouldering", "groups": ["Footwork", "Grips", "Body position", "Dynamic moves", "Finger care"]},
+    {"id": "snow", "title": "Ski & snowboard", "groups": ["Carving", "Moguls", "Powder", "Park", "Off-piste"]},
+    {"id": "ride", "title": "Horse riding", "groups": ["Seat", "Aids", "Transitions", "Jumping", "Groundwork"]},
+    {"id": "racket", "title": "Tennis & padel", "groups": ["Serve", "Forehand", "Backhand", "Volley", "Footwork"]},
+    {"id": "golf", "title": "Golf", "groups": ["Grip & set-up", "Swing", "Chipping", "Putting", "Course"]},
+    {"id": "pilates", "title": "Pilates", "groups": ["Core", "Spine", "Hips", "Shoulders", "Reformer", "Flows"]},
+    {"id": "barre", "title": "Barre", "groups": ["Legs", "Glutes", "Arms", "Core", "Posture", "Flows"]},
+    {"id": "pole", "title": "Pole dance", "groups": ["Spins", "Climbs", "Inverts", "Holds", "Floorwork", "Conditioning"]},
+    {"id": "dance", "title": "Dance", "groups": ["Basics", "Combos", "Isolations", "Turns", "Musicality"]},
+    {"id": "mobility", "title": "Mobility & rehab", "groups": ["Neck", "Shoulders", "Spine", "Hips", "Knees", "Ankles & feet"]},
+    {"id": "prenatal", "title": "Prenatal & postnatal", "groups": ["Pregnancy", "Birth prep", "Postnatal", "Core & floor", "Breathing"]},
+    {"id": "floor", "title": "Pelvic floor & core", "groups": ["Breathing", "Deep core", "Pelvic floor", "Posture", "Routines"]},
+    {"id": "breath", "title": "Breathwork & meditation", "groups": ["Breathing", "Calm", "Focus", "Sleep", "Routines"]},
+    {"id": "cook", "title": "Cooking", "groups": ["Basics & knife skills", "Breakfast", "Mains", "Sides & salads", "Desserts", "Batch cooking"]},
+    {"id": "nutrition", "title": "Nutrition & meal prep", "groups": ["Protein", "Hydration", "Planning", "Snacks", "Supplements"]},
+    {"id": "beauty", "title": "Beauty & skincare", "groups": ["Skin", "Hair", "Nails", "Face massage", "Routines"]},
+    {"id": "crafts", "title": "Sewing & crafts", "groups": ["Sewing", "Knitting & crochet", "Patterns", "Repairs", "DIY"]}
+  ]'::jsonb
+$$;
+
+-- A folder name Supabase Storage takes as part of an object key (Codex 1865). The API refuses a key outside
+-- VALID_OBJECT_KEY of supabase/storage, src/storage/limits.ts (master, commit e00277a, 2026-10-12):
+--   const VALID_OBJECT_KEY = /^[A-Za-z0-9_/!.*'() &$=@;:+,?-]*$/
+-- the same characters here, without « / » (one path component), and never empty. An older slug a Redo keeps
+-- (« équilibre ») may be outside it: its sheet can be rewritten, but no photo can be written into its folder.
+create or replace function public.p10_storage_ok(x text) returns boolean
+language sql immutable security definer set search_path = '' as $$
+  select x is not null and x ~ '^[A-Za-z0-9_!.*''() &$=@;:+,?-]+$'
+$$;
+
+-- The video a sheet or a session comes from, as `rb.py` compares two of them (_same_url): source->>'url' trimmed, and
+-- without its trailing « / ». Null when there is none.
+create or replace function public.p10_video(p_source jsonb) returns text
+language sql immutable security definer set search_path = '' as $$
+  select nullif(rtrim(regexp_replace(case when jsonb_typeof(p_source) = 'object' then coalesce(p_source->>'url', '') else '' end,
+                                     '^\s+|\s+$', '', 'g'), '/'), '')
+$$;
+
+-- A sheet's or a session's source as the worker sends it, with the share marks the backend keeps (Codex 2422): every
+-- key starting with « share » (share, share_state, share_kind, shared_by) is dropped from the worker's, and the ones
+-- the row holds now (p_old, a « Redo ») are kept.
+create or replace function public.p10_source(p_new jsonb, p_old jsonb) returns jsonb
+language sql immutable security definer set search_path = '' as $$
+  select coalesce((select jsonb_object_agg(e.key, e.value) from jsonb_each(case when jsonb_typeof(p_new) = 'object' then p_new else '{}' end) e
+                   where e.key not like 'share%'), '{}'::jsonb)
+      || coalesce((select jsonb_object_agg(e.key, e.value) from jsonb_each(case when jsonb_typeof(p_old) = 'object' then p_old else '{}' end) e
+                   where e.key like 'share%'), '{}'::jsonb)
+$$;
+
+-- The photos a sheet's html shows: every « img/<name> » (the name runs up to a quote, a space, « ? », « # », « ) »,
+-- « < », « > », « & » or a backslash), once each.
+create or replace function public.p10_imgs(p_html text) returns text[]
+language sql immutable security definer set search_path = '' as $$
+  select coalesce(array_agg(distinct m[1]), '{}') from regexp_matches(coalesce(p_html, ''),
+    '(?:^|[^A-Za-z0-9_.-])img/([^"''[:space:]?#)<>&\\]*)', 'g') m
+$$;
+
+-- The page a « Redo » writes over, as it is now (its sheets and its session rows): the claim keeps it
+-- (request_claims.page_hash), worker_publish compares it under the rows' locks (a newer version is never replaced).
+create or replace function public.p10_page_hash(uid uuid, p_sheets text[], p_session text) returns text
+language sql stable security definer set search_path = '' as $$
+  select md5(coalesce((select jsonb_agg(to_jsonb(s) order by s.slug)::text from public.sheets s
+                       where s.user_id = uid and s.slug = any (coalesce(p_sheets, '{}'))), '[]')
+             || '|' || coalesce((select to_jsonb(s)::text from public.sessions s where s.user_id = uid and s.slug = p_session), ''))
+$$;
+
+-- The request and the attempt go together (Codex 2122): the attempt is the request's claim now, or one that ended on it.
+-- Checked before anything is written; a wrong pair answers bad_attempt.
+create or replace function public.p10_pair(p_request uuid, p_attempt uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.request_claims k where k.attempt = p_attempt and k.request_id = p_request)
+      or exists (select 1 from public.processing_ledger l where l.attempt = p_attempt and l.request_id = p_request)
+$$;
+
+-- The page a « Redo » is about (the request's note starts with « Redo: », its slug names the page: a sheet's slug, or
+-- session/<slug>), when that page exists: the slugs it may write over. Nothing for any other request, nor for a page
+-- removed since (that link is made as a new video, and counts).
+create or replace function public.p10_redo_own(uid uuid, p_note text, p_slug text,
+  out redo text, out sheets text[], out session text)
+language plpgsql stable security definer set search_path = '' as $$
+declare v text;
+begin
+  sheets := '{}';
+  if coalesce(p_note, '') !~ '^Redo:' or coalesce(p_slug, '') = '' then return; end if;
+  if p_slug like 'session/%' then
+    v := substr(p_slug, 9);
+    if not public.p10_slug_ok(v, array[v])
+       or not exists (select 1 from public.sessions s where s.user_id = uid and s.slug = v) then
+      return;
+    end if;
+    redo := p_slug; session := v;
+    -- of the session's items, only the sheets made from the session's own video (Codex 1903): an exercise added from
+    -- another video (« Add to session ») is shown to the worker read-only (p10_redo_others), never written over
+    select coalesce(array_agg(distinct i->>'slug') filter (where jsonb_typeof(i->'slug') = 'string'
+                    and public.p10_slug_ok(i->>'slug', array[i->>'slug'])), '{}') into sheets
+      from public.sessions s, jsonb_array_elements(case when jsonb_typeof(s.items) = 'array' then s.items else '[]' end) i
+      where s.user_id = uid and s.slug = v and public.p10_video(s.source) is not null
+        and exists (select 1 from public.sheets h where h.user_id = uid and h.slug = i->>'slug'
+                    and public.p10_video(h.source) = public.p10_video(s.source));
+  else
+    if not public.p10_slug_ok(p_slug, array[p_slug])
+       or not exists (select 1 from public.sheets s where s.user_id = uid and s.slug = p_slug) then
+      return;
+    end if;
+    redo := p_slug; sheets := array[p_slug];
+  end if;
+end $$;
+
+-- The other sheets of the session a « Redo » is about (Codex 1903): the sheets of its items that exist and come from
+-- another video (or from none). The worker gets them read-only (page.read_only), may keep them in the session's items,
+-- and never publishes them (bad_doc). Empty for any other request.
+create or replace function public.p10_redo_others(uid uuid, p_note text, p_slug text) returns text[]
+language sql stable security definer set search_path = '' as $$
+  select coalesce(array_agg(distinct h.slug), '{}')
+  from public.p10_redo_own(uid, p_note, p_slug) o
+  join public.sessions s on s.user_id = uid and s.slug = o.session
+  cross join lateral jsonb_array_elements(case when jsonb_typeof(s.items) = 'array' then s.items else '[]' end) i
+  join public.sheets h on h.user_id = uid and h.slug = i->>'slug'
+  where o.session is not null and jsonb_typeof(i->'slug') = 'string' and not (h.slug = any (o.sheets))
+$$;
+
+-- A note the worker writes on a request: a « Redo: » first line of the old note is kept first, as `rb.py error` does.
+create or replace function public.p10_note(p_old text, p_text text) returns text
+language sql immutable security definer set search_path = '' as $$
+  select case when coalesce(p_old, '') ~ '^Redo:' then split_part(p_old, E'\n', 1) || E'\n' || left(p_text, 2000)
+              else left(p_text, 2000) end
+$$;
+
+-- The answer kept for an attempt that ended (the replay of worker_publish or worker_settle): the one the worker got.
+create or replace function public.p10_answer(a uuid) returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select coalesce(l.answer,
+    jsonb_build_object('ok', l.outcome not in ('expired', 'lost'), 'outcome', l.outcome, 'counted', l.counted)
+    || case when l.outcome in ('expired', 'lost') then '{"error": "lease_lost"}'::jsonb else '{}' end) || '{"replay": true}'::jsonb
+  from public.processing_ledger l where l.attempt = a
+$$;
+
+-- One attempt's row of the ledger, its cost read from p_cost ({usd, calls, seconds, duration_s, platform, kind,
+-- prompt}; a missing or bad number is left empty, usd is kept between 0 and 100; a valid usd alone is a cost). A row
+-- already written without a cost (the lease's end, or an answer kept before a late call: Codex 2279) gets the cost the
+-- worker reports late, once; a cost already known is never replaced.
+create or replace function public.p10_ledger(p_attempt uuid, uid uuid, rid uuid, p_outcome text, p_reason text,
+  p_counted boolean, p_cost jsonb, p_redo text) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+declare j jsonb := case when jsonb_typeof(p_cost) = 'object' then p_cost else '{}'::jsonb end;
+  num text := '^[0-9]+(\.[0-9]+)?$';
+  v_has boolean := coalesce(j->>'usd' ~ num, false);
+  v_usd numeric := least(case when j->>'usd' ~ num then (j->>'usd')::numeric else 0 end, 100);
+  v_calls int := case when j->>'calls' ~ '^[0-9]{1,6}$' then (j->>'calls')::int end;
+  v_secs numeric := case when j->>'seconds' ~ num then least((j->>'seconds')::numeric, 1e8) end;
+  v_dur numeric := case when j->>'duration_s' ~ num then least((j->>'duration_s')::numeric, 1e8) end;
+  v_plat text := left(j->>'platform', 32);
+  v_knd text := case when j->>'kind' = 'glossary' then 'glossary' else 'video' end;
+  v_prm text := left(j->>'prompt', 64);
+begin
+  insert into public.processing_ledger (attempt, user_id, request_id, outcome, reason, counted, usd, calls, seconds,
+                                        duration_s, platform, kind, redo, prompt, cost_reported)
+  values (p_attempt, uid, rid, p_outcome, p_reason, p_counted, v_usd, v_calls, v_secs, v_dur, v_plat, v_knd, p_redo, v_prm, v_has)
+  on conflict (attempt) do update set usd = excluded.usd, calls = excluded.calls, seconds = excluded.seconds,
+    duration_s = excluded.duration_s, platform = excluded.platform, kind = excluded.kind, prompt = excluded.prompt,
+    cost_reported = true
+    where not public.processing_ledger.cost_reported and excluded.cost_reported;
+end $$;
+
+-- A lease that ended (called with its request_claims row locked): the link goes back to the queue when the request still
+-- shows that claim, or shows an error (reason other) when its round of claims is spent; the attempt is « expired ».
+create or replace function public.p10_expire(c public.request_claims, p_cost jsonb) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+declare v_max int := coalesce((select w.max_attempts from public.worker_settings w where w.id), 4);
+begin
+  if c.attempts >= v_max then
+    update public.requests r set status = 'error', reason = 'other', processed_at = now(),
+        note = public.p10_note(r.note, 'Reelbook tried several times and could not make this video.')
+      where r.id = c.request_id and r.status = 'processing' and r.processed_at = c.claimed_at;
+    if found then update public.request_claims k set errored = true where k.request_id = c.request_id; end if;
+  else
+    update public.requests r set status = 'queued', processed_at = null
+      where r.id = c.request_id and r.status = 'processing' and r.processed_at = c.claimed_at;
+  end if;
+  update public.request_claims k set lease_until = null where k.request_id = c.request_id;
+  perform public.p10_ledger(c.attempt, c.user_id, c.request_id, 'expired', null, false, p_cost, null);
+  update public.processing_ledger l set answer = '{"ok": false, "error": "lease_lost"}' where l.attempt = c.attempt and l.answer is null;
+end $$;
+
+-- Leases that ended without a word. The link's row is locked first (a row someone else holds now is left for the next
+-- claim), then its claim's.
+create or replace function public.p10_sweep() returns int
+language plpgsql volatile security definer set search_path = '' as $$
+declare c public.request_claims; v_id uuid; v_got uuid; n int := 0;
+begin
+  for v_id in select k.request_id from public.request_claims k where k.lease_until < now() loop
+    select r.id into v_got from public.requests r where r.id = v_id for update skip locked;
+    if v_got is null and exists (select 1 from public.requests r where r.id = v_id) then continue; end if;
+    select * into c from public.request_claims k where k.request_id = v_id and k.lease_until < now() for update skip locked;
+    if not found then continue; end if;
+    perform public.p10_expire(c, null);
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+-- What the worker needs about one claimed request: the request, the lease, the account's notebooks and slugs, its
+-- monthly count, and for a « Redo » the page as it is published (sheets and session rows, without user_id), with
+-- read_only: the session's sheets from another video, which it keeps but never publishes (Codex 1903).
+create or replace function public.p10_claim_payload(rid uuid, replay boolean) returns jsonb
+language plpgsql stable security definer set search_path = '' as $$
+declare c public.request_claims; r public.requests; o record; page jsonb;
+begin
+  select * into c from public.request_claims k where k.request_id = rid;
+  select * into r from public.requests q where q.id = rid;
+  select * into o from public.p10_redo_own(r.user_id, r.note, r.slug);
+  if o.redo is not null then
+    page := jsonb_build_object(
+      'session', (select to_jsonb(s) - 'user_id' from public.sessions s where s.user_id = r.user_id and s.slug = o.session),
+      'sheets', (select coalesce(jsonb_agg(to_jsonb(s) - 'user_id' order by s.slug), '[]') from public.sheets s
+                 where s.user_id = r.user_id and s.slug = any (o.sheets)),
+      'read_only', (select coalesce(jsonb_agg(to_jsonb(s) - 'user_id' order by s.slug), '[]') from public.sheets s
+                    where s.user_id = r.user_id and s.slug = any (public.p10_redo_others(r.user_id, r.note, r.slug))));
+  end if;
+  return jsonb_build_object('ok', true, 'replay', replay,
+    'request', jsonb_build_object('id', r.id, 'user_id', r.user_id, 'url', r.url, 'theme', r.theme, 'note', r.note,
+                                  'slug', r.slug, 'reason', r.reason, 'created_at', r.created_at),
+    'attempt', c.attempt, 'claimed_at', c.claimed_at, 'lease_until', c.lease_until, 'attempts', c.attempts,
+    'redo', o.redo, 'page', page, 'page_version', c.page_hash,
+    'account', jsonb_build_object(
+      'themes', (select coalesce(jsonb_agg(to_jsonb(t) - 'user_id' order by t.position, t.id), '[]') from public.user_themes t where t.user_id = r.user_id),
+      'sheets', (select coalesce(jsonb_agg(jsonb_build_object('slug', s.slug, 'kind', s.kind) order by s.slug), '[]') from public.sheets s where s.user_id = r.user_id),
+      'sessions', (select coalesce(jsonb_agg(jsonb_build_object('slug', s.slug, 'items', s.items) order by s.slug), '[]') from public.sessions s where s.user_id = r.user_id),
+      'used', public.p10_used(r.user_id), 'limit', public.p10_limit(r.user_id)));
+end $$;
+
+-- May the server take one more link of this account now? Served, no live lease of the account (one link at a time per
+-- account: its photo room, its slugs and its free « Redo » are decided by one attempt at a time), under its spend of
+-- the day, and under its monthly limit (the first « Redo » of a page that exists is free, so it passes the limit).
+create or replace function public.p10_can_claim(uid uuid, p_note text, p_slug text, day_cap numeric) returns boolean
+language plpgsql stable security definer set search_path = '' as $$
+declare o record;
+begin
+  if not public.served(uid) then return false; end if;
+  if exists (select 1 from public.request_claims k where k.user_id = uid and k.lease_until > now()) then return false; end if;
+  if (select coalesce(sum(l.usd), 0) from public.processing_ledger l
+      where l.user_id = uid and l.at >= date_trunc('day', now() at time zone 'utc') at time zone 'utc') >= day_cap then
+    return false;
+  end if;
+  if public.p10_used(uid) < public.p10_limit(uid) then return true; end if;
+  select * into o from public.p10_redo_own(uid, p_note, p_slug);
+  return o.redo is not null and not exists (select 1 from public.processing_ledger l
+    where l.user_id = uid and l.redo = o.redo and l.outcome = 'published');
+end $$;
+
+-- The host of a link, lowercased (no port, no user).
+create or replace function public.p10_host(p_url text) returns text
+language sql immutable security definer set search_path = '' as $$
+  select lower(substring(p_url from '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?([^/?#:]+)'))
+$$;
+
+-- A link the server handed to the computer (Codex 2087): its last end in the ledger is a final error needs_computer.
+-- Put back in the queue (« Do it on my computer »), it stays for `rb.py claim`: the server opens no new round on it.
+create or replace function public.p10_to_computer(rid uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select coalesce((select l.outcome = 'failed' and l.reason = 'needs_computer' from public.processing_ledger l
+                   where l.request_id = rid order by l.at desc, l.attempt limit 1), false)
+$$;
+
+-- The next link: p_attempt is the worker's own id for this try (a new uuid each time), p_lease_s the lease (30 s to
+-- 30 min), p_skip_hosts the hosts it does not make (« youtube.com » skips www.youtube.com and m.youtube.com too).
+-- Answers {ok, request: null, stop?} when there is nothing to take, {ok, request, attempt, lease_until, …} otherwise.
+create or replace function public.worker_claim(p_attempt uuid, p_lease_s int, p_skip_hosts text[] default '{}')
+returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare s public.worker_settings; c public.request_claims; rid uuid; uid uuid; spent numeric; skip text[]; now_ts timestamptz;
+  lease int := least(greatest(coalesce(p_lease_s, 600), 30), 1800); busy uuid[] := '{}'; o record; q public.requests;
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null then raise exception using errcode = '22023', message = 'worker: attempt required'; end if;
+  -- one claim at a time for the whole project: the checks below hold until the commit
+  perform pg_advisory_xact_lock(hashtext('reelbook worker'), hashtext('claim'));
+  now_ts := clock_timestamp();
+  -- the same attempt again, read under the lock (a replay sent while the first call was still open waited for it): what
+  -- it got the first time while its lease lives and the request shows it; lease_lost once it ended
+  select * into c from public.request_claims k where k.attempt = p_attempt;
+  if found then
+    if c.lease_until > now_ts and exists (select 1 from public.requests r where r.id = c.request_id and r.user_id = c.user_id
+                                          and r.status = 'processing' and r.processed_at = c.claimed_at) then
+      return public.p10_claim_payload(c.request_id, true);
+    end if;
+    return jsonb_build_object('ok', false, 'error', 'lease_lost');
+  end if;
+  if exists (select 1 from public.processing_ledger l where l.attempt = p_attempt) then
+    return jsonb_build_object('ok', false, 'error', 'attempt_used');
+  end if;
+  perform public.p10_sweep();
+  select * into s from public.worker_settings w where w.id;
+  if not found then return jsonb_build_object('ok', true, 'request', null, 'stop', 'no_settings'); end if;
+  if s.paused then return jsonb_build_object('ok', true, 'request', null, 'stop', 'paused'); end if;
+  select coalesce(sum(l.usd), 0) into spent from public.processing_ledger l
+    where l.at >= date_trunc('month', now() at time zone 'utc') at time zone 'utc';
+  if spent >= s.month_cap_usd then
+    return jsonb_build_object('ok', true, 'request', null, 'stop', 'month_cap', 'spent_usd', spent, 'cap_usd', s.month_cap_usd);
+  end if;
+  -- « Try again » (the app or `rb.py` put back in the queue a link whose round the server ended): a new round, twice at
+  -- most per link (goal 6); past that, the link shows the error again. Only for a served account (Codex 2062): a link an
+  -- account the server no longer serves put back in the queue is left for the computer (`rb.py queue`), and so is a link
+  -- whose last end was needs_computer (Codex 2087: « Do it on my computer » puts it back in the queue for the Mac).
+  update public.request_claims k set errored = false, attempts = 0, not_before = null, manual_retries = k.manual_retries + 1
+    from public.requests r
+    where r.id = k.request_id and r.status = 'queued' and k.lease_until is null
+      and (k.errored or k.attempts >= s.max_attempts) and k.manual_retries < 2 and not public.p10_to_computer(k.request_id)
+      and public.served(k.user_id);
+  update public.requests r set status = 'error', reason = 'other', processed_at = now(),
+      note = public.p10_note(r.note, 'Reelbook tried several times and could not make this video. It will not try again: a computer running Reelbook can still make it.')
+    from public.request_claims k
+    where r.id = k.request_id and r.status = 'queued' and k.lease_until is null
+      and (k.errored or k.attempts >= s.max_attempts) and k.manual_retries >= 2 and not public.p10_to_computer(k.request_id)
+      and public.served(k.user_id);
+  select coalesce(array_agg(lower(btrim(h, ' .'))), '{}') into skip from unnest(coalesce(p_skip_hosts, '{}')) h where btrim(h, ' .') <> '';
+  loop
+    -- one account after the other: the account whose last claim is the oldest (never claimed: first), then its oldest link
+    select r.id, r.user_id into rid, uid from public.requests r
+      left join public.request_claims k on k.request_id = r.id
+      where r.status = 'queued' and not (r.user_id = any (busy))
+        and (k.request_id is null or (not k.errored and k.attempts < s.max_attempts and (k.not_before is null or k.not_before <= now())))
+        and not exists (select 1 from unnest(skip) h where public.p10_host(r.url) = h or public.p10_host(r.url) like '%.' || h)
+        and public.p10_can_claim(r.user_id, r.note, r.slug, s.account_day_cap_usd)
+      order by (select max(k2.claimed_at) from public.request_claims k2 where k2.user_id = r.user_id) asc nulls first,
+               r.created_at, r.id
+      limit 1
+      for update of r skip locked;
+    if rid is null then return jsonb_build_object('ok', true, 'request', null); end if;
+    -- the account's lock (the one of its quota; worker_heartbeat, worker_publish_begin and worker_publish hold it): an
+    -- account whose lock is held now is busy and waits for the next claim (Codex 2003: a heartbeat still open). Once
+    -- held, the checks run again on what is committed now.
+    if pg_try_advisory_xact_lock(hashtext('reelbook quota'), hashtext(uid::text)) then
+      select * into q from public.requests r where r.id = rid;
+      if public.p10_can_claim(uid, q.note, q.slug, s.account_day_cap_usd) then exit; end if;
+    end if;
+    busy := busy || uid; rid := null;
+  end loop;
+  select * into o from public.p10_redo_own(uid, q.note, q.slug);
+  insert into public.request_claims as k (request_id, user_id, attempt, claimed_at, lease_until, attempts, not_before, slugs, page_hash)
+    values (rid, uid, p_attempt, now_ts, now_ts + make_interval(secs => lease), 1, null, o.sheets,
+            case when o.redo is not null then public.p10_page_hash(uid, o.sheets, o.session) end)
+    on conflict (request_id) do update set user_id = excluded.user_id, attempt = excluded.attempt,
+      claimed_at = excluded.claimed_at, lease_until = excluded.lease_until, attempts = k.attempts + 1,
+      not_before = null, slugs = excluded.slugs, errored = false, page_hash = excluded.page_hash;
+  update public.requests r set status = 'processing', processed_at = now_ts where r.id = rid;
+  return public.p10_claim_payload(rid, false);
+end $$;
+
+-- The attempt still holds its request: the request's row locked first, then its claim's; the claim is this attempt's,
+-- its lease has not ended (an ended lease never comes back), and the request is as the claim left it (its account,
+-- processing, processed_at = claimed_at). Null otherwise. The locks hold until the caller's commit.
+create or replace function public.p10_holds(p_request uuid, p_attempt uuid) returns public.request_claims
+language plpgsql volatile security definer set search_path = '' as $$
+declare c public.request_claims; r public.requests;
+begin
+  select * into r from public.requests q where q.id = p_request for update;
+  select * into c from public.request_claims k where k.request_id = p_request for update;
+  if not found or c.attempt is distinct from p_attempt or c.lease_until is null or c.lease_until <= clock_timestamp() then
+    return null;
+  end if;
+  if r.id is null or r.user_id is distinct from c.user_id or r.status is distinct from 'processing'
+     or r.processed_at is distinct from c.claimed_at then
+    return null;
+  end if;
+  return c;
+end $$;
+
+-- An attempt that no longer holds its request (publish or settle): its lease ended → as the sweep does (the link back to
+-- the queue when it still shows the claim, the attempt « expired »); the request changed meanwhile → the attempt « lost »,
+-- the link left as it is. The cost is written either way. Answers lease_lost.
+create or replace function public.p10_lose(p_request uuid, p_attempt uuid, p_cost jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare c public.request_claims; v jsonb := '{"ok": false, "error": "lease_lost"}';
+begin
+  select * into c from public.request_claims k where k.request_id = p_request and k.attempt = p_attempt for update;
+  if not found then return '{"ok": false, "error": "bad_attempt"}'::jsonb; end if;   -- never a row without its account
+  if c.lease_until is not null and c.lease_until <= clock_timestamp() then
+    perform public.p10_expire(c, p_cost);
+  else
+    update public.request_claims k set lease_until = null where k.request_id = p_request;
+    perform public.p10_ledger(p_attempt, c.user_id, p_request, 'lost', null, false, p_cost, null);
+  end if;
+  update public.processing_ledger l set answer = v where l.attempt = p_attempt and l.answer is null;
+  return v;
+end $$;
+
+create or replace function public.worker_heartbeat(p_request uuid, p_attempt uuid, p_lease_s int) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare c public.request_claims; t timestamptz := clock_timestamp() + make_interval(secs => least(greatest(coalesce(p_lease_s, 600), 30), 1800));
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null or p_request is null then raise exception using errcode = '22023', message = 'worker: request and attempt required'; end if;
+  c := public.p10_holds(p_request, p_attempt);
+  if c.request_id is null then return jsonb_build_object('ok', false, 'error', 'lease_lost'); end if;
+  -- the account's lock, as worker_claim takes it (Codex 2003): a claim never runs while a lease of the account is being
+  -- renewed; a claim that ran first saw this lease ended, so the lease is checked again once the lock is held
+  perform pg_advisory_xact_lock(hashtext('reelbook quota'), hashtext(c.user_id::text));
+  if c.lease_until <= clock_timestamp() then return jsonb_build_object('ok', false, 'error', 'lease_lost'); end if;
+  t := clock_timestamp() + make_interval(secs => least(greatest(coalesce(p_lease_s, 600), 30), 1800));
+  update public.request_claims k set lease_until = t where k.request_id = p_request;
+  return jsonb_build_object('ok', true, 'lease_until', t);
+end $$;
+
+-- The slugs a publish would take that the account already uses: a sheet of any kind, a session (a sheet and a session
+-- never share a slug: « Ready » opens the request's slug), a sheet's note, its practice dates, an item of a session, a
+-- notebook's id (the account's, or a built-in one), and with p_photos a photo folder that is not this request's own
+-- (worker_slugs); leaving out the page a « Redo » is about (p_own).
+create or replace function public.p10_taken(uid uuid, rid uuid, p_slugs text[], p_own text[], p_photos boolean) returns text[]
+language sql stable security definer set search_path = '' as $$
+  select coalesce(array_agg(distinct x order by x), '{}') from unnest(p_slugs) x
+  where not (x = any (coalesce(p_own, '{}')))
+    and (exists (select 1 from public.sheets s where s.user_id = uid and s.slug = x)
+         or exists (select 1 from public.sessions s where s.user_id = uid and s.slug = x)
+         or exists (select 1 from public.notes n where n.user_id = uid and n.slug = x)
+         -- a slug still used where the sheet is gone (Codex 2192): its practice dates, an item of a session
+         or exists (select 1 from public.practice_log p where p.user_id = uid and p.slug = x)
+         or exists (select 1 from public.sessions s, jsonb_array_elements(case when jsonb_typeof(s.items) = 'array' then s.items else '[]' end) i
+                    where s.user_id = uid and i->>'slug' = x)
+         -- a notebook's id, the account's or a built-in one (Codex 2385): #<id> opens the sheet before the notebook
+         or exists (select 1 from public.user_themes t where t.user_id = uid and t.id = x)
+         or exists (select 1 from jsonb_array_elements(public.p10_library()) b where b->>'id' = x)
+         or (p_photos and exists (select 1 from storage.objects o where o.bucket_id = 'sheets'
+                                  and o.name like uid::text || '/' || replace(replace(replace(x, '\', '\\'), '%', '\%'), '_', '\_') || '/%')
+             and not exists (select 1 from public.worker_slugs w where w.user_id = uid and w.slug = x and w.request_id = rid)))
+$$;
+
+-- Before the photos: the sheet slugs of this publish (new ones free, or this link's own folders from an earlier attempt,
+-- or a slug of the « Redo » page), the account's sheet and photo room for p_bytes more, and the beta lock on photos.
+-- Accepted, the slugs are reserved for this request and attempt (worker_slugs): only now may the worker write there.
+create or replace function public.worker_publish_begin(p_request uuid, p_attempt uuid, p_slugs text[], p_bytes bigint)
+returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare c public.request_claims; r public.requests; o record; taken text[]; lim record; u record; n_new int;
+  msg text; hint text;
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null or p_request is null then raise exception using errcode = '22023', message = 'worker: request and attempt required'; end if;
+  if not public.p10_pair(p_request, p_attempt) then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  if exists (select 1 from public.processing_ledger l where l.attempt = p_attempt) then return public.p10_answer(p_attempt); end if;
+  c := public.p10_holds(p_request, p_attempt);
+  if c.request_id is null then return jsonb_build_object('ok', false, 'error', 'lease_lost'); end if;
+  perform pg_advisory_xact_lock(hashtext('reelbook quota'), hashtext(c.user_id::text));
+  if c.lease_until <= clock_timestamp() then return jsonb_build_object('ok', false, 'error', 'lease_lost'); end if;
+  select * into r from public.requests q where q.id = p_request;
+  select * into o from public.p10_redo_own(c.user_id, r.note, r.slug);
+  -- a « Redo » whose page is gone, or changed, since the claim (Codex 2339): nothing is written there; worker_publish
+  -- checks it again under the page's locks
+  if c.page_hash is not null and (o.redo is null or public.p10_page_hash(c.user_id, o.sheets, o.session) is distinct from c.page_hash) then
+    return jsonb_build_object('ok', false, 'error', 'stale_page');
+  end if;
+  if p_slugs is null or cardinality(p_slugs) not between 1 and 30 or p_bytes is null or p_bytes < 0
+     or exists (select 1 from unnest(p_slugs) x where not public.p10_slug_ok(x, o.sheets)) then
+    return jsonb_build_object('ok', false, 'error', 'bad_slugs');
+  end if;
+  -- a folder Storage refuses as a key (Codex 1865: an older slug « équilibre »): no photo can go there. Its sheet can
+  -- still be rewritten without new photos (worker_publish takes a Redo sheet that brings none without a begin).
+  if exists (select 1 from unnest(p_slugs) x where not public.p10_storage_ok(x)) then
+    return jsonb_build_object('ok', false, 'error', 'bad_slug',
+      'slugs', (select jsonb_agg(distinct x) from unnest(p_slugs) x where not public.p10_storage_ok(x)));
+  end if;
+  taken := public.p10_taken(c.user_id, p_request, p_slugs, o.sheets, true);
+  if cardinality(taken) > 0 then return jsonb_build_object('ok', false, 'error', 'slug_taken', 'slugs', taken); end if;
+  select * into lim from public.quota_limits(c.user_id);
+  select * into u from public.quota_usage(c.user_id);
+  select count(*) into n_new from unnest(p_slugs) x
+    where not exists (select 1 from public.sheets s where s.user_id = c.user_id and s.slug = x);
+  if u.sheets + n_new > lim.max_sheets then
+    return jsonb_build_object('ok', false, 'error', 'quota', 'message', format('quota: %s sheets', lim.max_sheets));
+  end if;
+  if u.storage_bytes + p_bytes > lim.max_storage_mb::bigint * 1048576 then
+    return jsonb_build_object('ok', false, 'error', 'quota', 'message', format('quota: %s MB of photos', lim.max_storage_mb));
+  end if;
+  begin
+    perform public.beta_upload_ok(c.user_id);
+  exception when sqlstate 'P0001' then
+    get stacked diagnostics msg = message_text, hint = pg_exception_hint;
+    return jsonb_build_object('ok', false, 'error', 'photo_lock', 'message', msg, 'hint', hint);
+  end;
+  insert into public.worker_slugs as w (user_id, slug, request_id, attempt)
+    select distinct c.user_id, x, p_request, p_attempt from unnest(p_slugs) x
+    on conflict (user_id, slug) do update set request_id = excluded.request_id, attempt = excluded.attempt, declared_at = now();
+  update public.request_claims k set slugs = (select array_agg(distinct x) from unnest(k.slugs || p_slugs) x) where k.request_id = p_request;
+  return jsonb_build_object('ok', true, 'slugs', to_jsonb(p_slugs));
+end $$;
+
+-- The storage read check: <uid>/<slug>/img/<file> of a live lease of that account (the request as the claim left it),
+-- a folder that lease may read (the « Redo » page's from the claim on, the declared ones), not a sheet of the account
+-- now unless it is the page of that request's « Redo ».
+create or replace function public.worker_holds(p_name text) returns boolean
+language plpgsql stable security definer set search_path = '' as $$
+declare v_uid uuid; v_slug text;
+begin
+  begin
+    perform public.p10_worker_kid();
+  exception when insufficient_privilege then
+    return false;
+  end;
+  if p_name is null or p_name !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[^/]+/img/[A-Za-z0-9_-][A-Za-z0-9._-]*$' then
+    return false;
+  end if;
+  v_uid := split_part(p_name, '/', 1)::uuid;
+  v_slug := split_part(p_name, '/', 2);
+  return exists (
+    select 1 from public.request_claims k join public.requests r on r.id = k.request_id
+      cross join lateral public.p10_redo_own(v_uid, r.note, r.slug) o
+    where k.user_id = v_uid and k.lease_until > now() and v_slug = any (k.slugs)
+      and r.status = 'processing' and r.processed_at = k.claimed_at and r.user_id = k.user_id
+      and public.p10_slug_ok(v_slug, o.sheets)
+      and (not exists (select 1 from public.sheets s where s.user_id = v_uid and s.slug = v_slug) or v_slug = any (o.sheets)));
+end $$;
+
+-- The storage insert and update check: <uid>/<slug>/img/<file> of a live lease of that account, in a folder a
+-- worker_publish_begin of this very attempt accepted (worker_slugs), and only a name of this attempt, in every folder:
+-- « <the attempt's whole uuid>-<file> » (Codex 2253). A file the computer or the app wrote (img/1.jpg), a photo a page
+-- shows, or a file of another attempt is never written over; worker_publish switches the page to the new names.
+create or replace function public.worker_may_write(p_name text) returns boolean
+language plpgsql stable security definer set search_path = '' as $$
+declare v_uid uuid; v_slug text; v_file text;
+begin
+  begin
+    perform public.p10_worker_kid();
+  exception when insufficient_privilege then
+    return false;
+  end;
+  if p_name is null or p_name !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[^/]+/img/[A-Za-z0-9_-][A-Za-z0-9._-]*$' then
+    return false;
+  end if;
+  v_uid := split_part(p_name, '/', 1)::uuid;
+  v_slug := split_part(p_name, '/', 2);
+  v_file := split_part(p_name, '/', 4);
+  return exists (
+    select 1 from public.request_claims k join public.requests r on r.id = k.request_id
+      join public.worker_slugs w on w.user_id = k.user_id and w.slug = v_slug and w.request_id = k.request_id and w.attempt = k.attempt
+      cross join lateral public.p10_redo_own(v_uid, r.note, r.slug) o
+    where k.user_id = v_uid and k.lease_until > now()
+      and r.status = 'processing' and r.processed_at = k.claimed_at and r.user_id = k.user_id
+      and public.p10_slug_ok(v_slug, o.sheets)
+      and (not exists (select 1 from public.sheets s where s.user_id = v_uid and s.slug = v_slug) or v_slug = any (o.sheets))
+      and length(v_file) > 37 and left(v_file, 37) = k.attempt::text || '-');
+end $$;
+
+-- The publish, in one piece. p_doc: {"sheets": [{slug, theme, group, title, summary, duration, thumbnail, source,
+-- html, search_text, tags}], "session": {slug, theme, title, format, why, key_points, source, thumbnail, items} or
+-- absent}. Every sheet slug was reserved by a worker_publish_begin of this attempt (a sheet of the « Redo » page that
+-- brings no new photo may skip it). Only the page of this request's « Redo » is written over, never a sheet of its
+-- session from another video (read-only: it may stay in the items); every other sheet and the session are new: a slug
+-- the account uses (p10_taken), or one an app or the computer takes during this publish, refuses the whole publish
+-- (slug_taken). A new sheet's card (thumbnail) is one of this attempt's photos. The share marks of a source (share*)
+-- are the backend's: the worker's are dropped, a « Redo » keeps the row's.
+-- The request is closed (done, its slug: the session's, or the sheet's) and its cost written; it counts as a video
+-- unless it is the first « Redo » of a page that exists, published over that page. Answers {ok, outcome: 'published',
+-- counted, slug, used, limit} (kept with the attempt for a replay) or {ok: false, error}.
+create or replace function public.worker_publish(p_request uuid, p_attempt uuid, p_doc jsonb, p_cost jsonb default '{}')
+returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare c public.request_claims; r public.requests; o record; sh jsonb; ses jsonb; slugs text[]; taken text[];
+  themes text[]; counted boolean; main text; msg text; thumb text; n_new int; n int; v_redo text; v_ans jsonb;
+  v_ro text[]; v_decl text[]; v_e jsonb; sh2 jsonb := '[]'; v_prev public.sheets; v_old text[]; v_new text[]; v_thumb text;
+  v_mine text;   -- a card of this attempt: img/<attempt uuid>-<file>
+  v_img text := '(^|[^A-Za-z0-9_.-])img/(?!' || p_attempt::text || '-)';
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null or p_request is null then raise exception using errcode = '22023', message = 'worker: request and attempt required'; end if;
+  v_mine := '^img/' || p_attempt::text || '-[A-Za-z0-9._-]+$';
+  if not public.p10_pair(p_request, p_attempt) then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  if exists (select 1 from public.processing_ledger l where l.attempt = p_attempt) then
+    perform public.p10_ledger(p_attempt, null, p_request, 'lost', null, false, p_cost, null);   -- a late cost, once
+    return public.p10_answer(p_attempt);
+  end if;
+  c := public.p10_holds(p_request, p_attempt);
+  -- after the locks: an answer written meanwhile (this attempt's, or the sweep's); its late cost, once (Codex 2279)
+  if exists (select 1 from public.processing_ledger l where l.attempt = p_attempt) then
+    perform public.p10_ledger(p_attempt, null, p_request, 'lost', null, false, p_cost, null);
+    return public.p10_answer(p_attempt);
+  end if;
+  if c.request_id is null then return public.p10_lose(p_request, p_attempt, p_cost); end if;
+  perform pg_advisory_xact_lock(hashtext('reelbook quota'), hashtext(c.user_id::text));
+  if c.lease_until <= clock_timestamp() then return public.p10_lose(p_request, p_attempt, p_cost); end if;
+  select * into r from public.requests q where q.id = p_request;
+  select * into o from public.p10_redo_own(c.user_id, r.note, r.slug);
+  v_ro := public.p10_redo_others(c.user_id, r.note, r.slug);
+  -- a « Redo » writes over its page only as the claim handed it (Codex 2339): the page's rows locked, then compared with
+  -- request_claims.page_hash; a page changed since (by the computer, the app), made since, or gone since (the claim
+  -- kept a version, the page is no more: nothing is made again in its place) answers stale_page
+  if c.page_hash is not null and o.redo is null then
+    return jsonb_build_object('ok', false, 'error', 'stale_page');
+  end if;
+  if o.redo is not null then
+    perform 1 from public.sheets s where s.user_id = c.user_id and s.slug = any (o.sheets) order by s.slug for update;
+    perform 1 from public.sessions s where s.user_id = c.user_id and s.slug = o.session for update;
+    if public.p10_page_hash(c.user_id, o.sheets, o.session) is distinct from c.page_hash then
+      return jsonb_build_object('ok', false, 'error', 'stale_page');
+    end if;
+  end if;
+  -- the document
+  sh := case when jsonb_typeof(p_doc->'sheets') = 'array' then p_doc->'sheets' end;
+  ses := case when jsonb_typeof(p_doc->'session') = 'object' then p_doc->'session' end;
+  if sh is null or jsonb_array_length(sh) not between 1 and 30 or (p_doc ? 'session' and jsonb_typeof(p_doc->'session') <> 'null' and ses is null)
+     or exists (select 1 from jsonb_array_elements(sh) e where jsonb_typeof(e) <> 'object'
+                or jsonb_typeof(e->'slug') is distinct from 'string' or not public.p10_slug_ok(e->>'slug', o.sheets)
+                or coalesce(e->>'kind', 'sheet') <> 'sheet'
+                or coalesce(e->>'theme', '') = '' or coalesce(e->>'group', '') = '' or coalesce(e->>'title', '') = ''
+                or coalesce(e->>'html', '') = '' or length(e->>'html') > 1000000
+                -- a new sheet shows this attempt's photos only, and its card one of them (Codex 2412); a sheet of the
+                -- Redo page is checked below
+                or (not ((e->>'slug') = any (o.sheets)) and ((e->>'html') ~ v_img or coalesce(e->>'thumbnail', '') !~ v_mine))
+                or (e ? 'source' and jsonb_typeof(e->'source') <> 'object') or (e ? 'tags' and jsonb_typeof(e->'tags') <> 'object')) then
+    return jsonb_build_object('ok', false, 'error', 'bad_doc');
+  end if;
+  if exists (select 1 from jsonb_array_elements(sh) x where (x->>'slug') = any (v_ro)) then
+    return jsonb_build_object('ok', false, 'error', 'bad_doc', 'message', 'a sheet of the session from another video is read-only');
+  end if;
+  select array_agg(x->>'slug') into slugs from jsonb_array_elements(sh) x;
+  select coalesce(array_agg(w.slug), '{}') into v_decl from public.worker_slugs w
+    where w.user_id = c.user_id and w.request_id = p_request and w.attempt = p_attempt;
+  -- every sheet slug declared by this attempt's begin; a sheet of the Redo page that brings no new photo may skip it
+  -- (Codex 1865: its folder may be one Storage refuses)
+  if (select count(distinct x) from unnest(slugs) x) <> cardinality(slugs)
+     or exists (select 1 from unnest(slugs) x where not (x = any (v_decl)) and not (x = any (o.sheets))) then
+    return jsonb_build_object('ok', false, 'error', 'bad_doc', 'message', 'every sheet slug is declared once (worker_publish_begin)');
+  end if;
+  -- the photos of a sheet of the Redo page (Codex 2412, 1865): its html shows this attempt's new photos or the ones its
+  -- published version shows (or its card); new photos only in a folder this attempt's begin accepted; its card is a
+  -- photo of the version published now: a new one, one the html still shows, or the one it has when the photos are
+  -- the same as before. A card left out is the one it has, under the same rule.
+  for v_e in select x from jsonb_array_elements(sh) x loop
+    if (v_e->>'slug') = any (o.sheets) then
+      select * into v_prev from public.sheets s where s.user_id = c.user_id and s.slug = v_e->>'slug';
+      v_old := public.p10_imgs(v_prev.html);
+      v_new := public.p10_imgs(v_e->>'html');
+      v_thumb := coalesce(nullif(v_e->>'thumbnail', ''), v_prev.thumbnail, '');
+      if exists (select 1 from unnest(v_new) x where left(x, 37) is distinct from p_attempt::text || '-'
+                 and not (x = any (v_old || case when v_prev.thumbnail like 'img/%' then array[substr(v_prev.thumbnail, 5)] else '{}' end)))
+         or (not ((v_e->>'slug') = any (v_decl)) and (v_thumb ~ v_mine or exists (select 1 from unnest(v_new) x where left(x, 37) = p_attempt::text || '-')))
+         or not (v_thumb ~ v_mine or (v_thumb like 'img/%' and substr(v_thumb, 5) = any (v_new))
+                 or (v_thumb = coalesce(v_prev.thumbnail, '') and v_new @> v_old and v_new <@ v_old)) then
+        return jsonb_build_object('ok', false, 'error', 'bad_doc', 'message', 'the photos of ' || (v_e->>'slug'));
+      end if;
+      v_e := v_e || jsonb_build_object('thumbnail', v_thumb);
+    end if;
+    sh2 := sh2 || jsonb_build_array(v_e);
+  end loop;
+  sh := sh2;
+  if ses is not null and (jsonb_typeof(ses->'slug') is distinct from 'string'
+      or not public.p10_slug_ok(ses->>'slug', case when o.session is not null then array[o.session] else '{}' end)
+      or ses->>'slug' = any (slugs) or coalesce(ses->>'theme', '') = '' or coalesce(ses->>'title', '') = ''
+      or jsonb_typeof(ses->'items') is distinct from 'array' or jsonb_array_length(ses->'items') = 0
+      or exists (select 1 from jsonb_array_elements(ses->'items') i where jsonb_typeof(i) <> 'object'
+                 or jsonb_typeof(i->'slug') is distinct from 'string' or not ((i->>'slug') = any (slugs || v_ro)))
+      or (ses ? 'key_points' and jsonb_typeof(ses->'key_points') <> 'array')
+      or (ses ? 'source' and jsonb_typeof(ses->'source') <> 'object')
+      or (coalesce(ses->>'thumbnail', '') <> '' and not (cardinality(string_to_array(ses->>'thumbnail', '/')) = 3
+          and split_part(ses->>'thumbnail', '/', 1) = any (slugs) and split_part(ses->>'thumbnail', '/', 1) = any (v_decl)
+          and split_part(ses->>'thumbnail', '/', 2) = 'img'
+          and split_part(ses->>'thumbnail', '/', 3) ~ ('^' || p_attempt::text || '-[A-Za-z0-9._-]+$')))) then
+    return jsonb_build_object('ok', false, 'error', 'bad_doc', 'message', 'session');
+  end if;
+  -- notebooks: the account's (an account with none takes any, as rb.py)
+  select coalesce(array_agg(t.id), '{}') into themes from public.user_themes t where t.user_id = c.user_id;
+  if cardinality(themes) > 0 and exists (select 1 from jsonb_array_elements(sh) e where not ((e->>'theme') = any (themes))
+                                         union all select 1 where ses is not null and not ((ses->>'theme') = any (themes))) then
+    return jsonb_build_object('ok', false, 'error', 'unknown_theme');
+  end if;
+  -- the slug guard (P10 debt R): new slugs only, but the page of this request's « Redo »
+  taken := public.p10_taken(c.user_id, p_request, slugs, o.sheets, false);
+  if ses is not null and ses->>'slug' is distinct from o.session
+     and (exists (select 1 from public.sessions s where s.user_id = c.user_id and s.slug = ses->>'slug')
+          or exists (select 1 from public.sheets s where s.user_id = c.user_id and s.slug = ses->>'slug')
+          or exists (select 1 from public.notes n where n.user_id = c.user_id and n.slug ~ '^session/[^/]+(/[1-9][0-9]*)?$'
+                     and split_part(n.slug, '/', 2) = ses->>'slug')
+          or exists (select 1 from public.practice_log l where l.user_id = c.user_id and l.slug ~ '^session/[^/]+(/[1-9][0-9]*)?$'
+                     and split_part(l.slug, '/', 2) = ses->>'slug')
+          or exists (select 1 from public.user_themes t where t.user_id = c.user_id and t.id = ses->>'slug')
+          or exists (select 1 from jsonb_array_elements(public.p10_library()) b where b->>'id' = ses->>'slug')) then
+    taken := taken || ('session/' || (ses->>'slug'));
+  end if;
+  if cardinality(taken) > 0 then return jsonb_build_object('ok', false, 'error', 'slug_taken', 'slugs', to_jsonb(taken)); end if;
+  begin
+    -- the « Redo » page: written over
+    insert into public.sheets as s (user_id, slug, kind, theme, "group", title, summary, duration, thumbnail, source,
+                                    html, search_text, tags)
+      select c.user_id, e->>'slug', 'sheet', e->>'theme', e->>'group', e->>'title', coalesce(e->>'summary', ''),
+             coalesce(e->>'duration', ''), coalesce(nullif(e->>'thumbnail', ''), 'img/thumb.jpg'),
+             public.p10_source(e->'source', null), e->>'html', left(coalesce(e->>'search_text', ''), 4000), coalesce(e->'tags', '{}')
+      from jsonb_array_elements(sh) e where (e->>'slug') = any (o.sheets)
+      on conflict (user_id, slug) do update set kind = excluded.kind, theme = excluded.theme, "group" = excluded."group",
+        title = excluded.title, summary = excluded.summary, duration = excluded.duration, thumbnail = excluded.thumbnail,
+        source = public.p10_source(excluded.source, s.source), html = excluded.html, search_text = excluded.search_text,
+        tags = case when (select e2 ? 'tags' from jsonb_array_elements(sh) e2 where e2->>'slug' = excluded.slug) then excluded.tags else s.tags end,
+        updated_at = now();
+    -- every other sheet: new, or nothing of this publish is kept
+    select count(*) into n_new from jsonb_array_elements(sh) e where not ((e->>'slug') = any (o.sheets));
+    insert into public.sheets (user_id, slug, kind, theme, "group", title, summary, duration, thumbnail, source,
+                               html, search_text, tags)
+      select c.user_id, e->>'slug', 'sheet', e->>'theme', e->>'group', e->>'title', coalesce(e->>'summary', ''),
+             coalesce(e->>'duration', ''), coalesce(nullif(e->>'thumbnail', ''), 'img/thumb.jpg'),
+             public.p10_source(e->'source', null), e->>'html', left(coalesce(e->>'search_text', ''), 4000), coalesce(e->'tags', '{}')
+      from jsonb_array_elements(sh) e where not ((e->>'slug') = any (o.sheets))
+      on conflict (user_id, slug) do nothing;
+    get diagnostics n = row_count;
+    if n <> n_new then raise exception using errcode = 'RB409', message = 'worker: a sheet slug was taken during the publish'; end if;
+    if ses is not null then
+      thumb := case when coalesce(ses->>'thumbnail', '') <> '' then c.user_id::text || '/' || (ses->>'thumbnail') else '' end;
+      if ses->>'slug' is not distinct from o.session then
+        update public.sessions s set theme = ses->>'theme', title = ses->>'title', format = coalesce(ses->>'format', ''),
+            why = coalesce(ses->>'why', ''), key_points = coalesce(ses->'key_points', '[]'), source = public.p10_source(ses->'source', s.source),
+            origin = 'video', thumbnail = thumb, items = ses->'items'
+          where s.user_id = c.user_id and s.slug = o.session;
+        get diagnostics n = row_count;
+      else
+        insert into public.sessions (user_id, slug, theme, title, format, why, key_points, source, origin, thumbnail, items)
+          values (c.user_id, ses->>'slug', ses->>'theme', ses->>'title', coalesce(ses->>'format', ''), coalesce(ses->>'why', ''),
+                  coalesce(ses->'key_points', '[]'), public.p10_source(ses->'source', null), 'video', thumb, ses->'items')
+          on conflict (user_id, slug) do nothing;
+        get diagnostics n = row_count;
+      end if;
+      if n <> 1 then raise exception using errcode = 'RB409', message = 'worker: the session slug was taken during the publish'; end if;
+    end if;
+  exception
+    when sqlstate 'RB409' then
+      return jsonb_build_object('ok', false, 'error', 'slug_taken', 'slugs', '[]'::jsonb, 'message', sqlerrm);
+    when sqlstate 'P0001' then
+      get stacked diagnostics msg = message_text;
+      return jsonb_build_object('ok', false, 'error', 'quota', 'message', msg);
+  end;
+  main := coalesce(ses->>'slug', slugs[1]);
+  -- the « Redo » that rewrote its own page (the session, or the sheet) is the one that may be free
+  v_redo := case when o.redo is not null and (case when o.session is not null then ses->>'slug' is not distinct from o.session
+                                                   else o.redo = any (slugs) end) then o.redo end;
+  counted := coalesce((p_cost->>'kind'), 'video') <> 'glossary' and (v_redo is null or exists (
+    select 1 from public.processing_ledger l where l.user_id = c.user_id and l.redo = v_redo and l.outcome = 'published'));
+  update public.requests q set status = 'done', slug = main, processed_at = now() where q.id = p_request;
+  update public.request_claims k set lease_until = null where k.request_id = p_request;
+  perform public.p10_ledger(p_attempt, c.user_id, p_request, 'published', null, counted, p_cost, v_redo);
+  v_ans := jsonb_build_object('ok', true, 'outcome', 'published', 'counted', counted, 'slug', main,
+                              'used', public.p10_used(c.user_id), 'limit', public.p10_limit(c.user_id));
+  update public.processing_ledger l set answer = v_ans where l.attempt = p_attempt;
+  return v_ans;
+end $$;
+
+-- Any other end of an attempt. p_outcome:
+--   error     the request shows the error: status error, p_reason (requests.reason), p_note;
+--   too_long  the same with the reason too_long (decision 18: refused before the download);
+--   retry     back to the queue with p_reason (« We're retrying »), not claimed again for p_retry_s seconds; when the
+--             round is spent (worker_settings.max_attempts claims), the error instead: reason other, a clear note;
+--   release   back to the queue as it was (a worker that stops), not counted as a claim, after p_retry_s seconds.
+-- A « Redo: » first line of the note is kept first, as `rb.py error` keeps it. Never counted as a video.
+create or replace function public.worker_settle(p_request uuid, p_attempt uuid, p_outcome text, p_reason text,
+  p_note text, p_retry_s int, p_cost jsonb default '{}') returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare c public.request_claims; r public.requests; v_note text; v_spent boolean; v_out text; v_ans jsonb;
+  v_wait interval := make_interval(secs => least(greatest(coalesce(p_retry_s, 0), 0), 86400));
+  v_reason text := case when p_outcome = 'too_long' then 'too_long' else p_reason end;
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null or p_request is null then raise exception using errcode = '22023', message = 'worker: request and attempt required'; end if;
+  if p_outcome is null or p_outcome not in ('error', 'too_long', 'retry', 'release') then
+    raise exception using errcode = '22023', message = 'worker: outcome is error, too_long, retry or release';
+  end if;
+  if p_outcome in ('error', 'retry') and v_reason is null then
+    raise exception using errcode = '22023', message = 'worker: a reason is required';
+  end if;
+  if not public.p10_pair(p_request, p_attempt) then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  if exists (select 1 from public.processing_ledger l where l.attempt = p_attempt) then
+    perform public.p10_ledger(p_attempt, null, p_request, 'lost', null, false, p_cost, null);   -- a late cost, once
+    return public.p10_answer(p_attempt);
+  end if;
+  c := public.p10_holds(p_request, p_attempt);
+  if exists (select 1 from public.processing_ledger l where l.attempt = p_attempt) then   -- Codex 2279, as worker_publish
+    perform public.p10_ledger(p_attempt, null, p_request, 'lost', null, false, p_cost, null);
+    return public.p10_answer(p_attempt);
+  end if;
+  if c.request_id is null then return public.p10_lose(p_request, p_attempt, p_cost); end if;
+  select * into r from public.requests q where q.id = p_request;
+  v_spent := p_outcome = 'retry' and c.attempts >= coalesce((select w.max_attempts from public.worker_settings w where w.id), 4);
+  v_note := case when p_note is null then r.note else public.p10_note(r.note, p_note) end;
+  if p_outcome in ('error', 'too_long') or v_spent then
+    -- a final error never shows a reason the app reads as « We're retrying » with hosted processing (app/index.html,
+    -- RETRYING: fetch_blocked, processing_failed, daily_cap): those become other, whose fix says the note and offers
+    -- « Try again » (Codex 2428); the ledger keeps the worker's reason
+    update public.requests q set status = 'error', processed_at = now(),
+        reason = case when v_spent or v_reason in ('fetch_blocked', 'processing_failed', 'daily_cap') then 'other' else v_reason end,
+        note = case when v_spent then public.p10_note(r.note, 'Reelbook tried several times and could not make this video.') else v_note end
+      where q.id = p_request;
+  elsif p_outcome = 'retry' then
+    update public.requests q set status = 'queued', reason = v_reason, note = v_note, processed_at = null where q.id = p_request;
+  else
+    update public.requests q set status = 'queued', processed_at = null where q.id = p_request;
+  end if;
+  update public.request_claims k set lease_until = null,
+    not_before = case when p_outcome in ('retry', 'release') and not v_spent then now() + v_wait end,
+    attempts = case when p_outcome = 'release' then greatest(k.attempts - 1, 0) else k.attempts end,
+    errored = p_outcome in ('error', 'too_long') or v_spent
+    where k.request_id = p_request;
+  v_out := case when p_outcome = 'error' or v_spent then 'failed' when p_outcome = 'release' then 'released' else p_outcome end;
+  perform public.p10_ledger(p_attempt, c.user_id, p_request, v_out, case when v_spent then 'other' else v_reason end, false, p_cost, null);
+  v_ans := jsonb_build_object('ok', true, 'outcome', v_out, 'counted', false) || case when v_spent then '{"spent": true}'::jsonb else '{}' end;
+  update public.processing_ledger l set answer = v_ans where l.attempt = p_attempt;
+  return v_ans;
+end $$;
+
+-- The title of a notebook as `rb.py` (_slugify) and app/index.html (slugify) make its id: accents dropped, lowercase,
+-- every run of characters outside [a-z0-9] one « - », trimmed of « - », 40 characters at most.
+create or replace function public.p10_slugify(x text) returns text
+language sql immutable security definer set search_path = '' as $$
+  select left(btrim(regexp_replace(lower(regexp_replace(normalize(x, NFD), '[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]', '', 'g')), '[^a-z0-9]+', '-', 'g'), '-'), 40)
+$$;
+
+-- A notebook for the account of a live lease (Codex 2317), with the rules of `rb.py add-theme`: p_theme {"id": "<id>"}
+-- adds a built-in notebook of app/config.js (its title and groups: the copy below, which tests/p10-worker-schema.test.cjs
+-- checks against the file); {"title", "description"} adds a notebook of the account's own: id custom-<the title
+-- slugified>, a description of 30 characters or more, never a built-in notebook's id or title (error builtin, with the
+-- id to add instead). An account with no notebook yet gets none (no_themes: the app makes the default ones on its first
+-- visit, and a first row written here would cancel them). A notebook the account has already is answered as it is
+-- (added false). The schema has no cap on notebooks. Answers {ok, added, theme: {id, title, description, groups,
+-- builtin}} or {ok: false, error: 'bad_attempt' | 'lease_lost' | 'bad_theme' (+message) | 'builtin' (+id) | 'no_themes'}.
+create or replace function public.worker_add_theme(p_request uuid, p_attempt uuid, p_theme jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare c public.request_claims; t public.user_themes; e jsonb; v_added boolean; v_builtin boolean; v_slug text;
+  v_id text; v_title text; v_desc text := ''; v_groups jsonb := '[]';
+  j jsonb := case when jsonb_typeof(p_theme) = 'object' then p_theme else '{}'::jsonb end;
+  lib jsonb := public.p10_library();
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null or p_request is null then raise exception using errcode = '22023', message = 'worker: request and attempt required'; end if;
+  if not public.p10_pair(p_request, p_attempt) then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  c := public.p10_holds(p_request, p_attempt);
+  if c.request_id is null then return jsonb_build_object('ok', false, 'error', 'lease_lost'); end if;
+  if jsonb_typeof(j->'id') = 'string' and not (j ? 'title') and not (j ? 'description') then
+    select x into e from jsonb_array_elements(lib) x where x->>'id' = j->>'id';
+    if e is null then
+      return jsonb_build_object('ok', false, 'error', 'bad_theme',
+        'message', format('%s is not a built-in notebook; a notebook of your own: title and description', left(j->>'id', 80)));
+    end if;
+    v_id := e->>'id'; v_title := e->>'title'; v_groups := e->'groups'; v_builtin := true;
+  elsif not (j ? 'id') and jsonb_typeof(j->'title') = 'string' and jsonb_typeof(j->'description') = 'string' then
+    v_title := regexp_replace(j->>'title', '^\s+|\s+$', '', 'g');
+    v_desc := regexp_replace(j->>'description', '^\s+|\s+$', '', 'g');
+    if v_title = '' or char_length(v_title) > 200 or char_length(v_desc) > 4000 then
+      return jsonb_build_object('ok', false, 'error', 'bad_theme', 'message', 'a title (200 characters at most) and a description');
+    end if;
+    if char_length(v_desc) < 30 then
+      return jsonb_build_object('ok', false, 'error', 'bad_theme',
+        'message', 'the description needs at least 30 characters: say what belongs in this notebook');
+    end if;
+    v_slug := public.p10_slugify(v_title);
+    select x into e from jsonb_array_elements(lib) x where v_slug in (x->>'id', public.p10_slugify(x->>'title'));
+    if e is not null then return jsonb_build_object('ok', false, 'error', 'builtin', 'id', e->>'id'); end if;
+    v_id := 'custom-' || coalesce(nullif(v_slug, ''), to_hex(extract(epoch from now())::bigint));
+    v_builtin := false;
+  else
+    return jsonb_build_object('ok', false, 'error', 'bad_theme', 'message', 'p_theme is {"id": "<built-in id>"} or {"title", "description"}');
+  end if;
+  if not exists (select 1 from public.user_themes u where u.user_id = c.user_id) then
+    return jsonb_build_object('ok', false, 'error', 'no_themes');
+  end if;
+  insert into public.user_themes (user_id, id, title, description, groups, builtin, position)
+    values (c.user_id, v_id, v_title, v_desc, v_groups, v_builtin,
+            (select coalesce(max(u.position), 0) + 1 from public.user_themes u where u.user_id = c.user_id))
+    on conflict (user_id, id) do nothing;
+  v_added := found;
+  select * into t from public.user_themes u where u.user_id = c.user_id and u.id = v_id;
+  return jsonb_build_object('ok', true, 'added', v_added, 'theme', jsonb_build_object('id', t.id, 'title', t.title,
+    'description', t.description, 'groups', t.groups, 'builtin', t.builtin));
+end $$;
+
+-- For the app: is this account served, its videos counted this month, its limit, and when the count starts again.
+-- Null when signed out.
+create or replace function public.my_processing() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object('served', public.served(auth.uid()), 'used', public.p10_used(auth.uid()),
+    'limit', public.p10_limit(auth.uid()),
+    'resets_at', to_char(date_trunc('month', now() at time zone 'utc') + interval '1 month', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+  where auth.uid() is not null
+$$;
+
+-- « Send feedback »: a text (1 to 4 000 characters), an optional screenshot, the app's context. 3 an hour and 10 a day
+-- per account at most (« feedback: too many », try later). Answers the new row's id.
+create or replace function public.send_feedback(p_body text, p_shot text default null, p_context jsonb default '{}')
+returns uuid
+language plpgsql volatile security definer set search_path = '' as $$
+declare v_uid uuid := auth.uid(); v_id uuid; v_body text := btrim(coalesce(p_body, ''));
+begin
+  if v_uid is null then raise exception using errcode = '42501', message = 'feedback: sign in first'; end if;
+  if char_length(v_body) not between 1 and 4000 then raise exception using errcode = 'P0001', message = 'feedback: text'; end if;
+  if p_shot is not null and (char_length(p_shot) > 1400000 or p_shot !~ '^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$') then
+    raise exception using errcode = 'P0001', message = 'feedback: screenshot';
+  end if;
+  if p_context is not null and (jsonb_typeof(p_context) <> 'object' or octet_length(p_context::text) > 4000) then
+    raise exception using errcode = 'P0001', message = 'feedback: context';
+  end if;
+  perform pg_advisory_xact_lock(hashtext('reelbook feedback'), hashtext(v_uid::text));
+  if (select count(*) from public.feedback f where f.user_id = v_uid and f.created_at > now() - interval '1 hour') >= 3
+     or (select count(*) from public.feedback f where f.user_id = v_uid and f.created_at > now() - interval '1 day') >= 10 then
+    raise exception using errcode = 'P0001', message = 'feedback: too many',
+      hint = 'Thank you: we have your last messages. Try again later.';
+  end if;
+  insert into public.feedback (user_id, body, shot, context) values (v_uid, v_body, p_shot, coalesce(p_context, '{}'))
+    returning feedback.id into v_id;
+  return v_id;
+end $$;
+
+-- Internal: run by the functions above as their owner, never by a client nor by the worker's role directly.
+revoke execute on function public.p10_worker_kid() from public, anon, authenticated, service_role;
+revoke execute on function public.served(uuid) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_used(uuid) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_limit(uuid) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_slug_ok(text, text[]) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_redo_own(uuid, text, text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_note(text, text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_answer(uuid) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_ledger(uuid, uuid, uuid, text, text, boolean, jsonb, text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_expire(public.request_claims, jsonb) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_sweep() from public, anon, authenticated, service_role;
+revoke execute on function public.p10_claim_payload(uuid, boolean) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_can_claim(uuid, text, text, numeric) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_host(text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_holds(uuid, uuid) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_lose(uuid, uuid, jsonb) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_taken(uuid, uuid, text[], text[], boolean) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_page_hash(uuid, text[], text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_pair(uuid, uuid) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_slugify(text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_library() from public, anon, authenticated, service_role;
+revoke execute on function public.p10_storage_ok(text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_video(jsonb) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_source(jsonb, jsonb) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_imgs(text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_redo_others(uuid, text, text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_to_computer(uuid) from public, anon, authenticated, service_role;
+-- The worker's functions: the worker's role only (granted below, with the role).
+revoke execute on function public.worker_claim(uuid, int, text[]) from public, anon, authenticated, service_role;
+revoke execute on function public.worker_heartbeat(uuid, uuid, int) from public, anon, authenticated, service_role;
+revoke execute on function public.worker_publish_begin(uuid, uuid, text[], bigint) from public, anon, authenticated, service_role;
+revoke execute on function public.worker_holds(text) from public, anon, authenticated, service_role;
+revoke execute on function public.worker_may_write(text) from public, anon, authenticated, service_role;
+revoke execute on function public.worker_publish(uuid, uuid, jsonb, jsonb) from public, anon, authenticated, service_role;
+revoke execute on function public.worker_settle(uuid, uuid, text, text, text, int, jsonb) from public, anon, authenticated, service_role;
+revoke execute on function public.worker_add_theme(uuid, uuid, jsonb) from public, anon, authenticated, service_role;
+-- The app's.
+revoke execute on function public.my_processing() from public, anon, service_role;
+grant execute on function public.my_processing() to authenticated;
+revoke execute on function public.send_feedback(text, text, jsonb) from public, anon, service_role;
+grant execute on function public.send_feedback(text, text, jsonb) to authenticated;
+
+-- The worker's role (decision 24): no login of its own; PostgREST and Storage switch to it for a token whose role is
+-- reelbook_worker (authenticator is granted it). It is granted anon, so that it gets what the public key already gets
+-- (the schemas' usage, the storage tables' rights, which the policies below narrow) and nothing more; its own rights
+-- are the worker_* functions and the storage policies below. Made once; a project where the owner may not create roles
+-- gets a warning and skips the rest of this block (nothing else depends on it).
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'reelbook_worker') then
+    begin
+      create role reelbook_worker nologin;
+    exception when insufficient_privilege then
+      raise warning 'reelbook: the role reelbook_worker could not be created here (no CREATEROLE): the hosted worker cannot sign in on this backend';
+      return;
+    end;
+  end if;
+  begin
+    if exists (select 1 from pg_roles where rolname = 'authenticator') then execute 'grant reelbook_worker to authenticator'; end if;
+    if exists (select 1 from pg_roles where rolname = 'anon') then execute 'grant anon to reelbook_worker'; end if;
+  exception when insufficient_privilege then
+    raise warning 'reelbook: % (grant reelbook_worker to authenticator, anon to reelbook_worker): run them as the project owner', sqlerrm;
+  end;
+  execute 'grant execute on function public.worker_claim(uuid, int, text[]) to reelbook_worker';
+  execute 'grant execute on function public.worker_heartbeat(uuid, uuid, int) to reelbook_worker';
+  execute 'grant execute on function public.worker_publish_begin(uuid, uuid, text[], bigint) to reelbook_worker';
+  execute 'grant execute on function public.worker_holds(text) to reelbook_worker';
+  execute 'grant execute on function public.worker_may_write(text) to reelbook_worker';
+  execute 'grant execute on function public.worker_publish(uuid, uuid, jsonb, jsonb) to reelbook_worker';
+  execute 'grant execute on function public.worker_settle(uuid, uuid, text, text, text, int, jsonb) to reelbook_worker';
+  execute 'grant execute on function public.worker_add_theme(uuid, uuid, jsonb) to reelbook_worker';
+  -- the photos of a live lease: read its folders (worker_holds), write only where an accepted worker_publish_begin of
+  -- this attempt allows it (worker_may_write); nothing else of the sheets bucket, and no delete
+  execute 'drop policy if exists "worker sheet files read" on storage.objects';
+  execute 'drop policy if exists "worker sheet files insert" on storage.objects';
+  execute 'drop policy if exists "worker sheet files update" on storage.objects';
+  execute $p$create policy "worker sheet files read" on storage.objects for select to reelbook_worker
+    using (bucket_id = 'sheets' and public.worker_holds(name))$p$;
+  execute $p$create policy "worker sheet files insert" on storage.objects for insert to reelbook_worker
+    with check (bucket_id = 'sheets' and public.worker_may_write(name))$p$;
+  execute $p$create policy "worker sheet files update" on storage.objects for update to reelbook_worker
+    using (bucket_id = 'sheets' and public.worker_may_write(name)) with check (bucket_id = 'sheets' and public.worker_may_write(name))$p$;
+end $$;

@@ -346,7 +346,8 @@ test('R3: one list of reasons: the column\'s check (schema.sql, additive and ide
   const list = text => [...text.matchAll(/'([a-z_]+)'/g)].map(m => m[1]);
   const check = sql.split('add constraint requests_reason_check')[1].split(';')[0];
   const expected = ['signin_required', 'quota', 'needs_computer', 'private', 'removed', 'restricted', 'not_video', 'fetch_blocked', 'processing_failed', 'daily_cap', 'other'];
-  assert.deepEqual(list(check), expected);
+  // P10 slice 2: too_long is written by the hosted server only (worker_settle); the app shows it from lot S4 on
+  assert.deepEqual(list(check), [...expected, 'too_long']);
   assert.deepEqual(list(/const REASONS = \[([^\]]+)\]/.exec(app)[1]), expected);
   assert.deepEqual([...(/REASONS = \(([^)]+)\)/.exec(rb)[1]).matchAll(/"([a-z_]+)"/g)].map(m => m[1]), expected);
   assert.match(sql, /alter table public\.requests add column if not exists reason text;\nalter table public\.requests drop constraint if exists requests_reason_check;\nalter table public\.requests add constraint requests_reason_check/);

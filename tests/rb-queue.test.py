@@ -210,7 +210,8 @@ class ErrorReason(Base):
     def test_every_reason_of_the_column_is_accepted_and_written(self):
         sql = (ROOT / "supabase" / "schema.sql").read_text()
         check = sql.split("add constraint requests_reason_check", 1)[1].split(";", 1)[0]
-        self.assertEqual(tuple(re.findall(r"'([a-z_]+)'", check)), rb.REASONS, "one list for the column and rb.py")
+        # P10 slice 2: too_long is written by the hosted server only (worker_settle), never by rb.py
+        self.assertEqual(tuple(re.findall(r"'([a-z_]+)'", check)), rb.REASONS + ("too_long",), "one list for the column and rb.py")
         for reason in ("signin_required", "private", "removed", "not_video", "other", "quota"):
             fake = self.use_reason([{"id": "a", "status": "processing", "note": None, "reason": None}])
             self.run_cmd(rb.cmd_error, ["a", "--reason", reason, "--note", "Login", "wall"])

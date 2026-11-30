@@ -1,0 +1,1099 @@
+// P10 S1: supabase/schema.sql on a real local Postgres (embedded-postgres: real server binaries, several connections, so
+// the two-workers and skip-locked scenarios are real), Supabase auth / storage / roles stubbed by stubs.sql with the
+// hosted default privileges. Not run by CI (no dependency in the repo). To run it, outside the repo:
+//   D=$(mktemp -d) && cp tests/sql/p10-worker/* "$D" && (cd "$D" && npm init -y >/dev/null && npm i embedded-postgres pg) \
+//     && node "$D/run.mjs" supabase/schema.sql
+// It starts its own server on port 55991 in a temporary folder and removes it at the end. Expected: « N ok, 0 failed » (N in the PR).
+import EmbeddedPostgres from 'embedded-postgres';
+import pgpkg from 'pg';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+const schema = fs.readFileSync(process.argv[2], 'utf8');
+const stubs = fs.readFileSync(path.join(here, 'stubs.sql'), 'utf8');
+const PORT = 55991;
+const dir = path.join(here, 'data-' + Date.now());
+const pg = new EmbeddedPostgres({ databaseDir: dir, user: 'postgres', password: 'pw', port: PORT, persistent: false, onLog: () => {} });
+await pg.initialise(); await pg.start();
+let fails = 0, oks = 0;
+const ok = (cond, msg, extra) => { if (cond) { oks++; console.log('ok   ' + msg); } else { fails++; console.log('FAIL ' + msg + (extra !== undefined ? ' → ' + JSON.stringify(extra) : '')); } };
+const conn = async (user = 'postgres') => { const c = new pgpkg.Client({ host: 'localhost', port: PORT, user, password: 'pw', database: 'reelbook' }); c.on('error', () => {}); clients.push(c); await c.connect(); return c; };
+const clients = [];
+try {
+  const boot = pg.getPgClient(); await boot.connect(); await boot.query('create database reelbook'); await boot.end();
+  const su = await conn();
+  await su.query(stubs);
+  const warn = []; su.on('notice', n => warn.push(n.message));
+  await su.query(schema); ok(true, 'schema.sql, first run');
+  await su.query(schema); ok(true, 'schema.sql, second run (replayed whole)');
+  ok(warn.filter(w => /^reelbook:/.test(w)).length === 0, 'no reelbook warning (the role and its grants were made)', warn);
+
+  // ---- data -------------------------------------------------------------------------------------------------
+  const U = {};
+  for (const [k, confirmed] of [['owner', 1], ['a', 1], ['b', 1], ['c', 0], ['d', 1], ['e', 1], ['q', 1], ['s', 1]]) {
+    U[k] = (await su.query(`insert into auth.users (email, email_confirmed_at, created_at) values ($1, $2, now() - interval '2 days') returning id`,
+      [k + '@x.test', confirmed ? new Date() : null])).rows[0].id;
+  }
+  await su.query(`insert into public.account_quotas (user_id, note, served, max_videos_per_month, max_requests_per_day)
+                  values ($1, 'exempt: maintainer', true, 1000, 1000)`, [U.owner]);
+  await su.query(`insert into public.account_quotas (user_id, served) values ($1, false)`, [U.e]);
+  await su.query(`insert into public.account_quotas (user_id, max_requests_per_day) values ($1, 100)`, [U.q]);
+  await su.query(`insert into public.share_admissions (account, owner, token) values ($1, $2, 'AAAAAAAAAAAAAAAAAAAAAA')`, [U.d, U.a]);
+  for (const k of Object.keys(U)) await su.query(`insert into public.user_themes (user_id, id, title) values ($1, 'strength', 'Strength')`, [U[k]]);
+  await su.query(`insert into public.worker_keys (kid, note) values ('key-hostinger-1', 'test')`);
+  await su.query(`insert into storage.buckets (id, name, public) values ('sheets', 'sheets', false) on conflict do nothing`);
+  const addReq = async (uid, url, extra = {}) => (await su.query(
+    `insert into public.requests (user_id, url, note, slug, created_at) values ($1, $2, $3, $4, now()) returning id`,
+    [uid, url, extra.note ?? null, extra.slug ?? null])).rows[0].id;
+
+  const W = { role: 'reelbook_worker', kid: 'key-hostinger-1' };
+  const as = async (c, claims, role, sql, params = []) => {
+    await c.query('begin');
+    try {
+      await c.query(`set local role ${role}`);
+      await c.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(claims)]);
+      const r = await c.query(sql, params);
+      await c.query('commit');
+      return r.rows;
+    } catch (e) { await c.query('rollback'); throw e; }
+  };
+  const w = await conn('authenticator');
+  // Codex 2412 (pass 3): a new sheet needs a card of its attempt. A bench sheet with no thumbnail key gets
+  // img/<attempt>-thumb.jpg; a scenario that tests the card sets the key (null: none).
+  const withThumb = (fn, args) => {
+    if (fn !== 'worker_publish' || !Array.isArray(args[2]?.sheets)) return args;
+    const d = { ...args[2], sheets: args[2].sheets.map(s => s && typeof s === 'object' && !('thumbnail' in s) ? { ...s, thumbnail: `img/${args[1]}-thumb.jpg` } : s) };
+    return [args[0], args[1], d, ...args.slice(3)];
+  };
+  const worker = async (fn, args, claims = W) => {
+    args = withThumb(fn, args);
+    const ph = args.map((_, i) => '$' + (i + 1)).join(', ');
+    return (await as(w, claims, 'reelbook_worker', `select public.${fn}(${ph}) as r`, args))[0].r;
+  };
+  const user = (k, sql, params) => as(w, { sub: U[k], role: 'authenticated' }, 'authenticated', sql, params);
+  const reqRow = async id => (await su.query('select status, slug, reason, note, processed_at from public.requests where id = $1', [id])).rows[0];
+  const uuid = () => crypto.randomUUID();
+  const doc = (slug, extra = {}) => ({ sheets: [{ slug, theme: 'strength', group: 'Legs', title: 'T ' + slug, html: '<p>x</p>', ...extra }] });
+  const cost = { usd: 0.5, calls: 3, seconds: 90, duration_s: 40, platform: 'tiktok', prompt: 'v1' };
+  const make = async (lease = 300) => {   // claim + begin + publish; returns the claim
+    const a = uuid(); const c = await worker('worker_claim', [a, lease, ['youtube.com']]);
+    if (!c.request) return c;
+    const slug = 'auto-' + a.slice(0, 8);
+    const b = await worker('worker_publish_begin', [c.request.id, a, [slug], 1000]);
+    const p = await worker('worker_publish', [c.request.id, a, doc(slug), cost]);
+    return { ...c, b, p, a, slug };
+  };
+
+  // ---- 1. served ------------------------------------------------------------------------------------------------
+  const served = async k => (await su.query('select public.served($1) as s', [U[k]])).rows[0].s;
+  ok(!(await served('a')) && await served('owner'), 'no beta_settings row: nobody served but the override (owner)');
+  await su.query(`insert into public.beta_settings (seats_total) values (50)`);
+  const sv = {}; for (const k of Object.keys(U)) sv[k] = await served(k);
+  ok(sv.owner && sv.a && sv.b && sv.d && sv.q && !sv.c && !sv.e,
+    'with beta_settings: seat holders (a, b, q) + admitted (d) + owner override; not the unconfirmed (c) nor served=false (e)', sv);
+
+  // ---- 2. keys and roles ------------------------------------------------------------------------------------------
+  const err = async f => { try { await f(); return null; } catch (e) { return e.code + ' ' + e.message; } };
+  ok(/^42501 worker: unknown or revoked key/.test(await err(() => worker('worker_claim', [uuid(), 60, []], { role: 'reelbook_worker', kid: 'nope-nope-1' }))), 'unknown kid: 42501');
+  ok(/^42501 permission denied/.test(await err(() => user('a', 'select public.worker_claim($1, 60, $2)', [uuid(), []]))), 'authenticated cannot call worker_claim');
+  ok(/^42501 permission denied/.test(await err(() => as(w, {}, 'anon', 'select public.worker_claim($1, 60, $2)', [uuid(), []]))), 'anon cannot call worker_claim');
+  ok(/^42501 permission denied/.test(await err(() => as(w, W, 'reelbook_worker', 'select public.served($1)', [U.a]))), 'the worker cannot call served() directly');
+  ok(/^42501 permission denied/.test(await err(() => as(w, W, 'reelbook_worker', 'select * from public.requests'))) ||
+     (await as(w, W, 'reelbook_worker', 'select count(*)::int n from public.requests'))[0].n === 0, 'the worker reads no request row directly');
+  ok(/^42501 permission denied/.test(await err(() => as(w, W, 'reelbook_worker', 'select * from public.processing_ledger'))) ||
+     (await as(w, W, 'reelbook_worker', 'select count(*)::int n from public.processing_ledger'))[0].n === 0, 'the worker reads no ledger row directly');
+  ok(/^42501 permission denied/.test(await err(() => user('a', 'select * from public.request_claims'))) ||
+     (await user('a', 'select count(*)::int n from public.request_claims'))[0].n === 0, 'a user reads no claim');
+
+  // ---- 3. claim / publish / settle and their replays ------------------------------------------------------------
+  const r1 = await addReq(U.a, 'https://www.tiktok.com/@x/video/1');
+  const a1 = uuid();
+  const c1 = await worker('worker_claim', [a1, 300, []]);
+  ok(c1.ok && c1.request?.id === r1 && c1.attempts === 1 && !c1.replay, 'claim: the queued link of a, lease and attempt', c1);
+  const row1 = await reqRow(r1);
+  const claimRow = (await su.query('select claimed_at from public.request_claims where request_id = $1', [r1])).rows[0];
+  ok(row1.status === 'processing' && +row1.processed_at === +claimRow.claimed_at, 'request: processing, processed_at = claimed_at');
+  const c1b = await worker('worker_claim', [a1, 300, []]);
+  ok(c1b.ok && c1b.replay === true && c1b.request.id === r1, 'claim replayed with the same attempt: the same request, replay true');
+  ok(Array.isArray(c1.account?.themes) && c1.account.used === 0 && c1.account.limit === 10, 'claim payload: the account\'s notebooks, used 0 of 10', c1.account);
+  const nb = await worker('worker_claim', [uuid(), 300, []]);
+  ok(nb.ok && nb.request === null, 'nothing else queued: request null');
+  ok((await worker('worker_publish_begin', [r1, a1, ['Bad Slug'], 10])).error === 'bad_slugs', 'begin: a slug outside [a-z0-9-] refused');
+  const b1 = await worker('worker_publish_begin', [r1, a1, ['squat-a'], 2000]);
+  ok(b1.ok, 'begin: slug declared', b1);
+  const put = (name, claims = W) => as(w, claims, 'reelbook_worker',
+    `insert into storage.objects (bucket_id, name, metadata) values ('sheets', $1, '{"size": "1000"}') returning name`, [name]);
+  ok((await put(`${U.a}/squat-a/img/${a1}-1.jpg`)).length === 1, 'storage: the worker writes <a>/squat-a/img/<attempt>-1.jpg (declared slug, live lease)');
+  ok(/42501|row-level security/.test(await err(() => put(`${U.a}/other/img/${a1}-1.jpg`))), 'storage: an undeclared slug refused');
+  ok(/42501|row-level security/.test(await err(() => put(`${U.b}/squat-a/img/${a1}-1.jpg`))), 'storage: another account\'s folder refused');
+  ok(/42501|row-level security/.test(await err(() => put(`${U.a}/squat-a/meta.json`))), 'storage: outside img/ refused');
+  ok(/42501|row-level security/.test(await err(() => put(`${U.a}/squat-a/img/${a1}-2.jpg`, { role: 'reelbook_worker', kid: 'nope-nope-1' }))), 'storage: unknown kid refused');
+  ok((await as(w, W, 'reelbook_worker', `select name from storage.objects where bucket_id = 'sheets'`)).length === 1, 'storage: the worker sees the declared folder only');
+  ok((await as(w, W, 'reelbook_worker', `delete from storage.objects where bucket_id = 'sheets' returning name`)).length === 0, 'storage: the worker deletes nothing');
+  const p1 = await worker('worker_publish', [r1, a1, doc('squat-a'), cost]);
+  ok(p1.ok && p1.outcome === 'published' && p1.counted === true && p1.used === 1, 'publish: the sheet written, counted, used 1', p1);
+  const row1b = await reqRow(r1);
+  ok(row1b.status === 'done' && row1b.slug === 'squat-a', 'request: done, slug squat-a');
+  const p1b = await worker('worker_publish', [r1, a1, doc('squat-a'), cost]);
+  ok(p1b.ok && p1b.replay === true && p1b.outcome === 'published' && p1b.counted === true, 'publish replayed: the stored answer, nothing written twice', p1b);
+  ok((await su.query(`select count(*)::int n from public.processing_ledger where attempt = $1`, [a1])).rows[0].n === 1, 'ledger: one row for the attempt');
+  ok(/42501|row-level security/.test(await err(() => put(`${U.a}/squat-a/img/${a1}-3.jpg`))), 'storage: refused once the lease ended');
+
+  const r2 = await addReq(U.a, 'https://www.instagram.com/reel/EXAMPLE0002');
+  const a2 = uuid(); await worker('worker_claim', [a2, 300, []]);
+  const s2 = await worker('worker_settle', [r2, a2, 'error', 'private', 'Private account', null, { usd: 0.02 }]);
+  ok(s2.ok && s2.outcome === 'failed' && s2.counted === false, 'settle error: failed, not counted', s2);
+  const row2 = await reqRow(r2);
+  ok(row2.status === 'error' && row2.reason === 'private' && row2.note === 'Private account', 'request: error, reason private, the note');
+  const s2b = await worker('worker_settle', [r2, a2, 'error', 'other', 'again', null, {}]);
+  ok(s2b.replay === true && s2b.outcome === 'failed' && (await reqRow(r2)).reason === 'private', 'settle replayed: the stored answer, the request untouched');
+
+  const r3 = await addReq(U.a, 'https://www.tiktok.com/@x/video/3', { note: 'Redo: the knees', slug: 'squat-a' });
+  const a3 = uuid(); await worker('worker_claim', [a3, 300, []]);
+  await worker('worker_settle', [r3, a3, 'retry', 'fetch_blocked', 'blocked', 120, {}]);
+  const row3 = await reqRow(r3);
+  ok(row3.status === 'queued' && row3.reason === 'fetch_blocked' && row3.note === 'Redo: the knees\nblocked', 'settle retry: queued, reason kept, the « Redo: » line first', row3);
+  ok((await worker('worker_claim', [uuid(), 300, []])).request === null, 'retry: not claimed again before p_retry_s');
+  await su.query(`update public.request_claims set not_before = now() - interval '1 s' where request_id = $1`, [r3]);
+  const a3b = uuid(); const c3 = await worker('worker_claim', [a3b, 300, []]);
+  ok(c3.request?.id === r3 && c3.attempts === 2, 'after the wait: claimed again, attempts 2');
+  ok(c3.redo === 'squat-a' && c3.page?.sheets?.[0]?.slug === 'squat-a', 'a « Redo »: the page as published comes with the claim', c3.page);
+  ok(c3.page.sheets[0].user_id === undefined, 'the page rows carry no user_id');
+  const r4 = await addReq(U.b, 'https://www.tiktok.com/@x/video/4');
+  const a4 = uuid(); await worker('worker_claim', [a4, 300, []]);
+  await worker('worker_settle', [r4, a4, 'too_long', null, 'Over 3 minutes', null, { usd: 0 }]);
+  ok((await reqRow(r4)).reason === 'too_long' && (await reqRow(r4)).status === 'error', 'settle too_long: error, reason too_long');
+  // finish r3 (a free first Redo of squat-a)
+  await worker('worker_publish_begin', [r3, a3b, ['squat-a'], 0]);
+  const p3 = await worker('worker_publish', [r3, a3b, doc('squat-a', { title: 'Squat fixed' }), cost]);
+  ok(p3.ok && p3.counted === false, 'first Redo of squat-a: published over it, not counted', p3);
+  ok((await su.query(`select title from public.sheets where user_id = $1 and slug = 'squat-a'`, [U.a])).rows[0].title === 'Squat fixed', 'the Redo wrote over its own page');
+
+  // ---- 4. the slug guard --------------------------------------------------------------------------------------
+  const r5 = await addReq(U.a, 'https://www.tiktok.com/@x/video/5');
+  const a5 = uuid(); await worker('worker_claim', [a5, 300, []]);
+  const b5 = await worker('worker_publish_begin', [r5, a5, ['squat-a'], 0]);
+  ok(b5.error === 'slug_taken' && b5.slugs[0] === 'squat-a', 'begin: a slug the account has → slug_taken', b5);
+  await worker('worker_publish_begin', [r5, a5, ['lunge-a'], 0]);
+  await su.query(`insert into public.sheets (user_id, slug, theme, "group", title, html) values ($1, 'lunge-a', 'strength', 'Legs', 'Mac', '<p>mac</p>')`, [U.a]);
+  const p5 = await worker('worker_publish', [r5, a5, doc('lunge-a'), cost]);
+  ok(p5.error === 'slug_taken', 'publish: the Mac took the slug meanwhile → slug_taken, nothing overwritten', p5);
+  ok((await su.query(`select title from public.sheets where user_id = $1 and slug = 'lunge-a'`, [U.a])).rows[0].title === 'Mac', 'the Mac\'s sheet is intact');
+  ok(/42501|row-level security/.test(await err(() => put(`${U.a}/lunge-a/img/${a5}-1.jpg`))), 'storage: the taken slug\'s folder is refused to the worker');
+  await worker('worker_publish_begin', [r5, a5, ['lunge-a-2'], 0]);
+  ok((await worker('worker_publish', [r5, a5, doc('lunge-a-2'), cost])).ok, 'the same attempt publishes under another slug');
+
+  // ---- 5. the Mac on the same row --------------------------------------------------------------------------------
+  const mac = (k, id) => user(k, `update public.requests set status = 'processing', processed_at = now() where id = $1 and status = 'queued' returning id`, [id]);
+  const r6 = await addReq(U.b, 'https://www.tiktok.com/@x/video/6');
+  const a6 = uuid(); await worker('worker_claim', [a6, 300, []]);
+  ok((await mac('b', r6)).length === 0, 'Mac claim (rb.py claim: status=eq.queued) on a row the worker holds: 0 rows, the Mac skips it');
+  const r7 = await addReq(U.b, 'https://www.tiktok.com/@x/video/7');
+  ok((await mac('b', r7)).length === 1, 'the Mac claims r7 first');
+  ok((await worker('worker_claim', [uuid(), 300, []])).request === null, 'the worker does not take the row the Mac holds');
+  // requeue-stuck of the Mac on the worker's row, then the worker publishes
+  await user('b', `update public.requests set status = 'queued', processed_at = null where id = $1 and status = 'processing'`, [r6]);
+  await worker('worker_publish_begin', [r6, a6, ['x-six'], 0]).then(v => ok(v.error === 'lease_lost', 'begin after the Mac requeued the row: lease_lost', v));
+  const p6 = await worker('worker_publish', [r6, a6, doc('x-six'), cost]);
+  ok(p6.error === 'lease_lost', 'publish after the Mac requeued the row: lease_lost, nothing written', p6);
+  const l6 = (await su.query('select outcome, usd from public.processing_ledger where attempt = $1', [a6])).rows[0];
+  ok(l6?.outcome === 'lost' && Number(l6.usd) === 0.5, 'ledger: the attempt is « lost » with its cost', l6);
+  ok((await worker('worker_publish', [r6, a6, doc('x-six'), cost])).replay === true, 'publish replayed after lease_lost: the stored answer');
+
+  // ---- 6. sweep: an ended lease ---------------------------------------------------------------------------------
+  const a8 = uuid(); const c8 = await worker('worker_claim', [a8, 30, []]);
+  const r8 = c8.request.id;   // r6, queued again by the Mac
+  await su.query(`update public.request_claims set lease_until = now() - interval '1 s' where request_id = $1`, [r8]);
+  const r9 = await addReq(U.d, 'https://www.tiktok.com/@x/video/9');
+  const a9 = uuid(); const c9 = await worker('worker_claim', [a9, 30, []]);
+  ok((await reqRow(r8)).status === 'queued' || c9.request.id === r8, 'sweep: a lease that ended, request untouched → back to the queue');
+  ok((await su.query('select outcome from public.processing_ledger where attempt = $1', [a8])).rows[0]?.outcome === 'expired', 'sweep: the attempt is « expired » in the ledger');
+  const lateP = await worker('worker_publish', [r8, a8, doc('late'), { usd: 0.4, calls: 2 }]);
+  ok(lateP.error === 'lease_lost' && lateP.replay === true, 'a late publish of the expired attempt: lease_lost', lateP);
+  ok(Number((await su.query('select usd from public.processing_ledger where attempt = $1', [a8])).rows[0].usd) === 0.4, 'its late cost is written to the expired row');
+  const claimed9 = c9.request.id;
+  await su.query(`update public.request_claims set lease_until = now() - interval '1 s' where request_id = $1`, [claimed9]);
+  await su.query(`update public.requests set processed_at = now() + interval '1 minute' where id = $1`, [claimed9]);   // someone else wrote it
+  await worker('worker_claim', [uuid(), 30, ['tiktok.com']]);
+  ok((await reqRow(claimed9)).status === 'processing', 'sweep: a request changed meanwhile (processed_at ≠ claimed_at) is left alone');
+  await su.query(`update public.requests set status = 'done' where status in ('queued', 'processing')`);
+  await su.query(`update public.request_claims set lease_until = null`);
+
+  // ---- 7. two workers at once -------------------------------------------------------------------------------------
+  const rx = await addReq(U.b, 'https://www.tiktok.com/@x/video/x');
+  const ry = await addReq(U.d, 'https://www.tiktok.com/@x/video/y');
+  const w2 = await conn('authenticator');
+  const begin = async (c) => { await c.query('begin'); await c.query('set local role reelbook_worker'); await c.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(W)]); };
+  await begin(w); await begin(w2);
+  const first = (await w.query('select public.worker_claim($1, 300, $2) r', [uuid(), []])).rows[0].r;   // holds the claim lock
+  let secondDone = false;
+  const second = w2.query('select public.worker_claim($1, 300, $2) r', [uuid(), []]).then(v => { secondDone = true; return v.rows[0].r; });
+  await new Promise(r => setTimeout(r, 300));
+  ok(!secondDone, 'two workers: the second claim waits for the first one\'s commit');
+  await w.query('commit');
+  const sec = await second; await w2.query('commit');
+  ok(first.request && sec.request && first.request.id !== sec.request.id && [rx, ry].includes(first.request.id) && [rx, ry].includes(sec.request.id),
+    'two workers: two different links, never the same', [first.request?.id, sec.request?.id]);
+  // skip locked: a row locked by another writer (the Mac's PATCH in flight) is passed over
+  await su.query(`update public.requests set status = 'done' where status in ('queued', 'processing')`);
+  await su.query(`update public.request_claims set lease_until = null`);
+  const rl = await addReq(U.b, 'https://www.tiktok.com/@x/video/locked');
+  const rf = await addReq(U.d, 'https://www.tiktok.com/@x/video/free');
+  const macTx = await conn();
+  await macTx.query('begin'); await macTx.query('select 1 from public.requests where id = $1 for update', [rl]);
+  const cs = await worker('worker_claim', [uuid(), 300, []]);
+  ok(cs.request?.id === rf, 'skip locked: the row another writer holds is passed over, the next one taken', cs.request?.id);
+  await macTx.query('rollback'); await macTx.end();
+  await su.query(`update public.requests set status = 'done' where status in ('queued', 'processing')`);
+  await su.query(`update public.request_claims set lease_until = null`);
+
+  // ---- 8. round robin --------------------------------------------------------------------------------------------
+  const rb1 = await addReq(U.b, 'https://www.tiktok.com/@x/video/rb1');
+  const rb2 = await addReq(U.b, 'https://www.tiktok.com/@x/video/rb2');
+  const rd1 = await addReq(U.s, 'https://www.tiktok.com/@x/video/rd1');
+  const order = [];
+  for (let i = 0; i < 3; i++) {   // each lease ended before the next claim: one live lease per account
+    const c = await worker('worker_claim', [uuid(), 300, []]); order.push(c.request?.id);
+    if (c.request) await su.query(`update public.request_claims set lease_until = null where request_id = $1`, [c.request.id]);
+  }
+  ok(order[0] === rd1 && order[1] === rb1 && order[2] === rb2, 'round robin: the account never served first (s), then b\'s links oldest first', order);
+  await su.query(`update public.requests set status = 'done' where status in ('queued', 'processing')`);
+  await su.query(`update public.request_claims set lease_until = null`);
+  const yt = await addReq(U.b, 'https://youtu.be/abc');
+  const yt2 = await addReq(U.b, 'https://m.youtube.com/watch?v=abc');
+  ok((await worker('worker_claim', [uuid(), 300, ['youtube.com', 'youtu.be']])).request === null, 'p_skip_hosts: youtu.be and m.youtube.com skipped');
+  await su.query(`update public.requests set status = 'done' where id in ($1, $2)`, [yt, yt2]);
+
+  // ---- 9. quota 10 a month, Redo free then paid -----------------------------------------------------------------
+  await su.query(`update public.worker_settings set account_day_cap_usd = 100`);   // the day cap is scenario 10
+  for (let i = 0; i < 11; i++) await addReq(U.q, 'https://www.tiktok.com/@q/video/' + i);
+  let made = 0, last;
+  for (let i = 0; i < 12; i++) { last = await make(); if (last.request) made++; else break; }
+  ok(made === 10 && last.request === null, 'quota: 10 videos made for q, the 11th link waits', { made });
+  const mp = (await user('q', 'select public.my_processing() r'))[0].r;
+  ok(mp.served === true && mp.used === 10 && mp.limit === 10 && /^\d{4}-\d{2}-01T00:00:00Z$/.test(mp.resets_at), 'my_processing: served, 10 of 10, resets on the 1st (UTC)', mp);
+  const qslug = (await su.query(`select slug from public.sheets where user_id = $1 order by slug limit 1`, [U.q])).rows[0].slug;
+  const redo1 = await addReq(U.q, 'https://www.tiktok.com/@q/video/0', { note: 'Redo: fix 1', slug: qslug });
+  const cr1 = await worker('worker_claim', [uuid(), 300, []]);
+  ok(cr1.request?.id === redo1, 'at 10 of 10, a first Redo is still claimed (it is free)', cr1.request?.id);
+  await worker('worker_publish_begin', [redo1, cr1.attempt, [qslug], 0]);
+  const pr1 = await worker('worker_publish', [redo1, cr1.attempt, doc(qslug), cost]);
+  ok(pr1.ok && pr1.counted === false && pr1.used === 10, 'first Redo: published, not counted (10 of 10)', pr1);
+  const redo2 = await addReq(U.q, 'https://www.tiktok.com/@q/video/0', { note: 'Redo: fix 2', slug: qslug });
+  ok((await worker('worker_claim', [uuid(), 300, []])).request === null, 'second Redo at 10 of 10: waits (it would count)');
+  await su.query(`update public.account_quotas set max_videos_per_month = 12 where user_id = $1`, [U.q]);
+  const cr2 = await worker('worker_claim', [uuid(), 300, []]);
+  const rid2 = cr2.request?.id === redo2 ? redo2 : cr2.request?.id;
+  if (cr2.request?.id !== redo2) {   // the 11th link came first (older): make it, then the Redo
+    await worker('worker_publish_begin', [rid2, cr2.attempt, ['q-eleven'], 0]);
+    await worker('worker_publish', [rid2, cr2.attempt, doc('q-eleven'), cost]);
+  }
+  const cr3 = cr2.request?.id === redo2 ? cr2 : await worker('worker_claim', [uuid(), 300, []]);
+  ok(cr3.request?.id === redo2, 'with the limit raised, the second Redo is claimed', cr3.request?.id);
+  await worker('worker_publish_begin', [redo2, cr3.attempt, [qslug], 0]);
+  const pr2 = await worker('worker_publish', [redo2, cr3.attempt, doc(qslug), cost]);
+  ok(pr2.ok && pr2.counted === true, 'second Redo of the same page: counted as a video', pr2);
+
+  // ---- 10. spend caps -------------------------------------------------------------------------------------------
+  await su.query(`update public.requests set status = 'done' where status in ('queued', 'processing')`);
+  await su.query(`update public.request_claims set lease_until = null`);
+  await su.query(`update public.worker_settings set account_day_cap_usd = 3`);
+  await addReq(U.b, 'https://www.tiktok.com/@x/video/day');
+  await su.query(`insert into public.processing_ledger (attempt, user_id, outcome, usd) values ($1, $2, 'failed', 3)`, [uuid(), U.b]);
+  ok((await worker('worker_claim', [uuid(), 300, []])).request === null, 'account day cap: b spent 3 $ today, its link waits');
+  await su.query(`update public.worker_settings set account_day_cap_usd = 10`);
+  const spent = Number((await su.query(`select sum(usd) s from public.processing_ledger`)).rows[0].s);
+  await su.query(`update public.worker_settings set month_cap_usd = $1`, [spent]);
+  const mc = await worker('worker_claim', [uuid(), 300, []]);
+  ok(mc.request === null && mc.stop === 'month_cap' && Number(mc.cap_usd) === spent, 'month cap reached: nothing claimed, stop month_cap', mc);
+  await su.query(`update public.worker_settings set month_cap_usd = 780`);
+  ok((await worker('worker_claim', [uuid(), 300, []])).request !== null, 'cap raised back to 780 $: claimed again');
+  await su.query(`delete from public.worker_settings`);
+  ok((await worker('worker_claim', [uuid(), 300, []])).stop === 'no_settings', 'no worker_settings row: the server makes nothing');
+  await su.query(`insert into public.worker_settings (id) values (true)`);
+  await su.query(`update public.requests set status = 'done' where status in ('queued', 'processing')`);
+  await su.query(`update public.request_claims set lease_until = null`);
+
+  // ---- 11. accounts not served -------------------------------------------------------------------------------------
+  await addReq(U.c, 'https://www.tiktok.com/@c/video/1');
+  await addReq(U.e, 'https://www.tiktok.com/@e/video/1');
+  ok((await worker('worker_claim', [uuid(), 300, []])).request === null, 'unconfirmed (c) and served=false (e): never claimed');
+  ok((await user('e', 'select public.my_processing() r'))[0].r.served === false, 'my_processing: served false for e');
+  await su.query(`delete from public.beta_settings`);
+  await addReq(U.a, 'https://www.tiktok.com/@a/video/nob');
+  const ow = await addReq(U.owner, 'https://www.tiktok.com/@o/video/1');
+  const co = await worker('worker_claim', [uuid(), 300, []]);
+  ok(co.request?.id === ow, 'no beta_settings row: only the owner (override) is claimed', co.request?.id);
+  ok((await worker('worker_claim', [uuid(), 300, []])).request === null, 'no beta_settings row: a\'s link waits');
+
+  // ---- 12. revoked key ----------------------------------------------------------------------------------------------
+  await su.query(`update public.worker_keys set revoked_at = now()`);
+  ok(/^42501 worker: unknown or revoked key/.test(await err(() => worker('worker_claim', [uuid(), 60, []]))), 'revoked key: worker_claim 42501');
+  ok(/^42501/.test(await err(() => worker('worker_settle', [ow, co.attempt, 'release', null, null, 0, {}]))), 'revoked key: worker_settle 42501');
+  ok(/42501|row-level security/.test(await err(() => put(`${U.owner}/anything/img/1.jpg`))), 'revoked key: storage refused');
+  await su.query(`update public.worker_keys set revoked_at = null`);
+  const rel = await worker('worker_settle', [ow, co.attempt, 'release', null, null, 0, {}]);
+  ok(rel.outcome === 'released' && (await reqRow(ow)).status === 'queued', 'release: back to the queue');
+  ok((await su.query('select attempts from public.request_claims where request_id = $1', [ow])).rows[0].attempts === 0, 'release: not counted as a claim');
+
+  // ---- 13. feedback ---------------------------------------------------------------------------------------------
+  const fid = (await user('a', `select public.send_feedback('The timer is too small', 'data:image/png;base64,iVBORw0KGgo=', '{"page":"sheet"}') r`))[0].r;
+  ok(/^[0-9a-f-]{36}$/.test(fid), 'send_feedback: a row, its id');
+  await user('a', `select public.send_feedback('two')`); await user('a', `select public.send_feedback('three')`);
+  ok(/feedback: too many/.test(await err(() => user('a', `select public.send_feedback('four')`))), 'send_feedback: the 4th within the hour refused');
+  ok(/feedback: screenshot/.test(await err(() => user('b', `select public.send_feedback('x', 'javascript:alert(1)')`))), 'send_feedback: a screenshot that is no image data refused');
+  ok(/permission denied/.test(await err(() => as(w, {}, 'anon', `select public.send_feedback('x')`))), 'send_feedback: anon refused');
+  ok((await user('a', 'select count(*)::int n from public.feedback').catch(() => [{ n: 0 }]))[0].n === 0, 'feedback: a user reads no row');
+
+  // ---- 16. Codex pass 1 (PR #158): one live lease per account, and the points it found -----------------------------
+  // Each scenario runs on its own account (served by its override); each check fails on the schema of 9a69d63.
+  const t = async (name, f) => { try { await f(); } catch (e) { fails++; console.log('FAIL (exception) ' + name + ': ' + (e.code || '') + ' ' + e.message); } };
+  const clean = async () => {
+    await su.query(`update public.requests set status = 'done' where status in ('queued', 'processing')`);
+    await su.query(`update public.request_claims set lease_until = null`);
+  };
+  await su.query(`update public.worker_settings set account_day_cap_usd = 100, month_cap_usd = 780, max_attempts = 4`);
+  const fresh = async (k, extra = {}) => {
+    U[k] = (await su.query(`insert into auth.users (email, email_confirmed_at, created_at) values ($1, now(), now() - interval '2 days') returning id`, [k + '@x.test'])).rows[0].id;
+    await su.query(`insert into public.account_quotas (user_id, served, max_requests_per_day, max_videos_per_month, max_storage_mb)
+                    values ($1, true, 1000, $2, $3)`, [U[k], extra.videos ?? 100, extra.mb ?? 200]);
+    await su.query(`insert into public.user_themes (user_id, id, title) values ($1, 'strength', 'Strength')`, [U[k]]);
+    return U[k];
+  };
+  const claimOne = async (lease = 300) => { const a = uuid(); const c = await worker('worker_claim', [a, lease, []]); return { ...c, a }; };
+  const putAs = (name, size = 1000) => as(w, W, 'reelbook_worker',
+    `insert into storage.objects (bucket_id, name, metadata) values ('sheets', $1, jsonb_build_object('size', $2::text)) returning name`, [name, size]);
+  const updAs = name => as(w, W, 'reelbook_worker', `update storage.objects set metadata = '{"size": "7"}' where bucket_id = 'sheets' and name = $1 returning name`, [name]);
+  const readAs = name => as(w, W, 'reelbook_worker', `select name from storage.objects where bucket_id = 'sheets' and name = $1`, [name]);
+  const sesDoc = (sheet, ses) => ({ ...doc(sheet), session: { slug: ses, theme: 'strength', title: 'S ' + ses, items: [{ slug: sheet, dose: '3 x 10' }] } });
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const begin2 = async c => { await c.query('begin'); await c.query('set local role reelbook_worker'); await c.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(W)]); };
+  const raw = (c, fn, args) => (args = withThumb(fn, args), c.query(`select public.${fn}(${args.map((_, i) => '$' + (i + 1)).join(', ')}) r`, args)).then(v => v.rows[0].r);
+
+  // A. at most one live lease per account
+  await t('A 2059', async () => {
+    await clean(); const uid = await fresh('fa');
+    const r1 = await addReq(uid, 'https://www.tiktok.com/@fa/video/1'); const r2 = await addReq(uid, 'https://www.tiktok.com/@fa/video/2');
+    const c1 = await claimOne(); const c2 = await claimOne();
+    ok(c1.request?.id === r1 && c2.request === null, 'A (2059): while fa\'s first link is made, its second waits (no two leases of one account)', [c1.request?.id, c2.request?.id]);
+    if (c2.request) await worker('worker_settle', [c2.request.id, c2.a, 'release', null, null, 0, {}]);
+    await worker('worker_publish_begin', [r1, c1.a, ['same-slug'], 0]);
+    await putAs(`${uid}/same-slug/img/${c1.a}-1.jpg`);
+    ok((await worker('worker_publish', [r1, c1.a, doc('same-slug'), cost])).ok, 'A (2059): the first link published same-slug');
+    const c3 = await claimOne();
+    ok(c3.request?.id === r2 && (await worker('worker_publish_begin', [r2, c3.a, ['same-slug'], 0])).error === 'slug_taken',
+      'A (2059): the second link, claimed after, cannot declare same-slug (slug_taken): never two links in one folder');
+    if (c3.request) await worker('worker_settle', [c3.request.id, c3.a, 'release', null, null, 0, {}]);
+  });
+  await t('A 2050', async () => {
+    await clean(); const uid = await fresh('fb', { mb: 1 });
+    const r1 = await addReq(uid, 'https://www.tiktok.com/@fb/video/1'); const r2 = await addReq(uid, 'https://www.tiktok.com/@fb/video/2');
+    const c1 = await claimOne();
+    ok((await worker('worker_publish_begin', [r1, c1.a, ['fb-one'], 600000])).ok, 'A (2050): fb declares 600 kB of its 1 MB');
+    const cx = await claimOne();
+    ok(cx.request === null, 'A (2050): fb\'s second link is not claimed meanwhile: no second room check on the same free bytes', cx.request?.id);
+    if (cx.request) await worker('worker_settle', [cx.request.id, cx.a, 'release', null, null, 0, {}]);
+    await putAs(`${uid}/fb-one/img/${c1.a}-1.jpg`, 600000);
+    await worker('worker_publish', [r1, c1.a, doc('fb-one'), cost]);
+    const c2 = await claimOne();
+    const b2 = await worker('worker_publish_begin', [r2, c2.a, ['fb-two'], 600000]);
+    ok(c2.request?.id === r2 && b2.error === 'quota', 'A (2050): claimed after, the second link sees the photos of the first: quota', b2);
+    if (c2.request) await worker('worker_settle', [c2.request.id, c2.a, 'release', null, null, 0, {}]);
+  });
+  await t('A 1922', async () => {
+    await clean(); const uid = await fresh('fc', { videos: 1 });
+    await addReq(uid, 'https://www.tiktok.com/@fc/video/1');
+    const m = await make(); ok(m.p?.ok && m.p.used === 1, 'A (1922): fc made its one video of the month', m.p);
+    const d1 = await addReq(uid, 'https://www.tiktok.com/@fc/video/1', { note: 'Redo: one', slug: m.slug });
+    const d2 = await addReq(uid, 'https://www.tiktok.com/@fc/video/1', { note: 'Redo: two', slug: m.slug });
+    const c1 = await claimOne(); const c2 = await claimOne();
+    ok(c1.request?.id === d1 && c2.request === null, 'A (1922): two Redo of one page at 1 of 1: only the first is claimed', [c1.request?.id, c2.request?.id]);
+    await worker('worker_publish_begin', [d1, c1.a, [m.slug], 0]);
+    const p1 = await worker('worker_publish', [d1, c1.a, doc(m.slug), cost]);
+    const c3 = await claimOne();
+    ok(p1.counted === false && c3.request === null && (await reqRow(d2)).status === 'queued',
+      'A (1922): the first is free; the second Redo would count and waits (the account stays at 1 of 1)', [p1, c3.request?.id]);
+  });
+
+  // B1. a new sheet or session never written over (2175)
+  await t('B1 2175', async () => {
+    await clean(); const uid = await fresh('g1');
+    const r = await addReq(uid, 'https://www.tiktok.com/@g1/video/1'); const c = await claimOne();
+    await worker('worker_publish_begin', [r, c.a, ['g1-sheet'], 0]);
+    const phone = await conn(); await phone.query('begin');
+    await phone.query(`insert into public.sessions (user_id, slug, theme, title, items) values ($1, 'leg-day', 'strength', 'Mine', '[]')`, [uid]);
+    await begin2(w2);
+    const pub = raw(w2, 'worker_publish', [r, c.a, sesDoc('g1-sheet', 'leg-day'), cost]).catch(e => ({ exception: e.message }));
+    await wait(300); await phone.query('commit'); await phone.end();
+    const p = await pub; await w2.query(p.exception ? 'rollback' : 'commit');
+    const ses = (await su.query(`select title, origin from public.sessions where user_id = $1 and slug = 'leg-day'`, [uid])).rows[0];
+    const sheet = (await su.query(`select count(*)::int n from public.sheets where user_id = $1 and slug = 'g1-sheet'`, [uid])).rows[0].n;
+    ok(p.error === 'slug_taken' && ses.title === 'Mine' && ses.origin === 'user' && sheet === 0 && (await reqRow(r)).status === 'processing',
+      'B1 (2175): the phone makes session leg-day during the publish → slug_taken, its session intact, nothing of the publish kept', { p, ses, sheet });
+    await worker('worker_settle', [r, c.a, 'release', null, null, 0, {}]);
+  });
+
+  // B2 and B3. a « Redo »: its folders readable from the claim, writable after an accepted begin, only under new names
+  await t('B2 B3 2347 1974', async () => {
+    await clean(); const uid = await fresh('g2');
+    const r0 = await addReq(uid, 'https://www.tiktok.com/@g2/video/1'); const c0 = await claimOne();
+    await worker('worker_publish_begin', [r0, c0.a, ['g2-page'], 0]);
+    await putAs(`${uid}/g2-page/img/${c0.a}-1.jpg`);
+    await worker('worker_publish', [r0, c0.a, doc('g2-page'), cost]);
+    const rr = await addReq(uid, 'https://www.tiktok.com/@g2/video/1', { note: 'Redo: the knees', slug: 'g2-page' });
+    const c = await claimOne(); const tag = c.a;
+    ok((await readAs(`${uid}/g2-page/img/${c0.a}-1.jpg`)).length === 1, 'B3 (1974): from the claim, the worker reads the Redo page\'s photos');
+    ok(/42501|row-level security/.test(await err(() => putAs(`${uid}/g2-page/img/${tag}-1.jpg`))), 'B3 (1974): before worker_publish_begin, no write in the Redo page\'s folder');
+    await su.query(`insert into public.beta_settings (seats_total, uploads_open) values (50, false)`);
+    const bl = await worker('worker_publish_begin', [rr, c.a, ['g2-page'], 0]);
+    ok(bl.error === 'photo_lock' && /42501|row-level security/.test(await err(() => putAs(`${uid}/g2-page/img/${tag}-2.jpg`))),
+      'B3 (1974): begin refused by the photo lock → still no write', bl);
+    await su.query(`delete from public.beta_settings`);
+    ok((await worker('worker_publish_begin', [rr, c.a, ['g2-page'], 0])).ok, 'B2: begin accepted for the Redo page');
+    ok((await updAs(`${uid}/g2-page/img/${c0.a}-1.jpg`)).length === 0, 'B2 (2347): a photo the page shows is never written over (update refused)');
+    ok(/42501|row-level security/.test(await err(() => putAs(`${uid}/g2-page/img/2.jpg`))), 'B2 (2347): a name without the attempt\'s mark refused in a published folder');
+    ok((await putAs(`${uid}/g2-page/img/${tag}-1.jpg`)).length === 1, 'B2 (2347): a new name « <attempt>-1.jpg » written beside the old photos');
+    ok((await updAs(`${uid}/g2-page/img/${tag}-1.jpg`)).length === 1, 'B2: the attempt may write its own new name again');
+    const p = await worker('worker_publish', [rr, c.a, doc('g2-page', { html: `<img src="img/${tag}-1.jpg">` }), cost]);
+    const html = (await su.query(`select html from public.sheets where user_id = $1 and slug = 'g2-page'`, [uid])).rows[0].html;
+    ok(p.ok && p.counted === false && html.includes(tag), 'B2 (2347): worker_publish switches the page to the new names, in one piece', p);
+  });
+
+  // B4. publish and settle lock the request and check it under that lock (1990)
+  await t('B4 1990', async () => {
+    await clean(); const uid = await fresh('g4');
+    for (const fn of ['worker_publish', 'worker_settle']) {
+      await clean();
+      const r = await addReq(uid, 'https://www.tiktok.com/@g4/video/' + fn); const c = await claimOne();
+      await worker('worker_publish_begin', [r, c.a, ['g4-' + fn.slice(7)], 0]);
+      const mac = await conn(); await mac.query('begin');
+      await mac.query(`update public.requests set status = 'queued', processed_at = null where id = $1`, [r]);
+      await begin2(w2);
+      const args = fn === 'worker_publish' ? [r, c.a, doc('g4-' + fn.slice(7)), cost] : [r, c.a, 'error', 'other', 'x', null, {}];
+      const pr = raw(w2, fn, args).catch(e => ({ exception: e.message }));
+      await wait(300); await mac.query('commit'); await mac.end();
+      const v = await pr; await w2.query(v.exception ? 'rollback' : 'commit');
+      ok(v.error === 'lease_lost' && (await reqRow(r)).status === 'queued',
+        `B4 (1990): the computer requeues the link while ${fn} runs → it waits for the row, then lease_lost; the link stays queued`, v);
+    }
+  });
+
+  // B5. an ended lease never comes back (1989, 1945)
+  await t('B5 1989 1945', async () => {
+    await clean(); const uid = await fresh('g5');
+    const r = await addReq(uid, 'https://www.tiktok.com/@g5/video/1'); const c = await claimOne();
+    await worker('worker_publish_begin', [r, c.a, ['g5-a'], 0]);
+    await su.query(`update public.request_claims set lease_until = now() - interval '1 s' where request_id = $1`, [r]);
+    const hb = await worker('worker_heartbeat', [r, c.a, 300]);
+    const lu = (await su.query(`select lease_until < now() past from public.request_claims where request_id = $1`, [r])).rows[0].past;
+    ok(hb.error === 'lease_lost' && lu, 'B5 (1989): a heartbeat after the lease ended: lease_lost, the lease not extended', hb);
+    const rp = await worker('worker_claim', [c.a, 300, []]);
+    ok(rp.ok === false && rp.error === 'lease_lost' && !rp.request, 'B5 (1945): the claim replayed after the lease ended: lease_lost, no data', rp);
+    const p = await worker('worker_publish', [r, c.a, doc('g5-a'), cost]);
+    const l = (await su.query(`select outcome, usd from public.processing_ledger where attempt = $1`, [c.a])).rows[0];
+    const n = (await su.query(`select count(*)::int n from public.sheets where user_id = $1`, [uid])).rows[0].n;
+    ok(p.error === 'lease_lost' && n === 0 && (await reqRow(r)).status === 'queued' && l?.outcome === 'expired' && Number(l.usd) === 0.5,
+      'B5 (1989): publish after the lease ended, before any sweep: lease_lost, nothing written, the link back in the queue, the cost kept', { p, n, l });
+  });
+
+  // B6. a spent round shows an error; « Try again » opens a new round, twice at most (1964)
+  await t('B6 1964', async () => {
+    await clean(); const uid = await fresh('g6');
+    await su.query(`update public.worker_settings set max_attempts = 2`);
+    const r = await addReq(uid, 'https://www.tiktok.com/@g6/video/1');
+    const c1 = await claimOne(); await worker('worker_settle', [r, c1.a, 'retry', 'fetch_blocked', 'blocked', 0, {}]);
+    const c2 = await claimOne(); const s2 = await worker('worker_settle', [r, c2.a, 'retry', 'fetch_blocked', 'blocked', 0, {}]);
+    const row = await reqRow(r);
+    ok(c2.request?.id === r && row.status === 'error' && row.reason === 'other' && /tried several times/.test(row.note) && s2.outcome === 'failed',
+      'B6 (1964): the second claim of a round of 2 ends in retry → the link shows an error (other, a clear note), not a silent queue', { row, s2 });
+    const tryAgain = () => su.query(`update public.requests set status = 'queued', note = null, processed_at = null where id = $1`, [r]);
+    let rounds = 0;
+    for (let i = 0; i < 3; i++) {
+      await tryAgain(); const c = await claimOne();
+      if (c.request?.id !== r) break;
+      rounds++; await worker('worker_settle', [r, c.a, 'error', 'fetch_blocked', 'blocked', null, {}]);
+    }
+    const end = await reqRow(r);
+    const mr = (await su.query(`select manual_retries from public.request_claims where request_id = $1`, [r])).rows[0]?.manual_retries;
+    ok(rounds === 2 && mr === 2 && end.status === 'error' && /will not try again/.test(end.note),
+      'B6 (1964): « Try again » twice gives a new round each time; the third shows the error again (counted on the server)', { rounds, mr, end });
+    await su.query(`update public.worker_settings set max_attempts = 1`);
+    const r2 = await addReq(uid, 'https://www.tiktok.com/@g6/video/2'); const c3 = await claimOne();
+    await su.query(`update public.request_claims set lease_until = now() - interval '1 s' where request_id = $1`, [r2]);
+    await claimOne();
+    const row2 = await reqRow(r2);
+    ok(c3.request?.id === r2 && row2.status === 'error' && row2.reason === 'other', 'B6 (1964): a lease that ends a spent round: the error too, not the queue', row2);
+    await su.query(`update public.worker_settings set max_attempts = 4`);
+  });
+
+  // B7. the older slugs of a page being redone (2035)
+  await t('B7 2035', async () => {
+    await clean(); const uid = await fresh('g7');
+    // the session and its sheets come from one video (pass 3, 1903: only those are the Redo's to rewrite)
+    const src = JSON.stringify({ url: 'https://www.tiktok.com/@g7/video/1' });
+    for (const s of ['old_squat', 'Ex.Two']) await su.query(`insert into public.sheets (user_id, slug, theme, "group", title, html, source) values ($1, $2, 'strength', 'Legs', $2, '<p>old</p>', $3)`, [uid, s, src]);
+    await su.query(`insert into public.sessions (user_id, slug, theme, title, items, origin, source) values ($1, 'leg-day', 'strength', 'Leg day', '[{"slug": "old_squat"}, {"slug": "Ex.Two"}]', 'video', $2)`, [uid, src]);
+    const r = await addReq(uid, 'https://www.tiktok.com/@g7/video/1', { note: 'Redo: fix', slug: 'session/leg-day' });
+    const c = await claimOne(); const tag = c.a;
+    const b = await worker('worker_publish_begin', [r, c.a, ['old_squat', 'Ex.Two', 'new-squat'], 0]);
+    ok(c.request?.id === r && b.ok, 'B7 (2035): begin accepts old_squat and Ex.Two, slugs of the session being redone', b);
+    ok((await putAs(`${uid}/Ex.Two/img/${tag}-1.jpg`)).length === 1, 'B7 (2035): storage takes Ex.Two/img/<new name>');
+    const d = { sheets: ['old_squat', 'Ex.Two', 'new-squat'].map(s => doc(s).sheets[0]),
+                session: { slug: 'leg-day', theme: 'strength', title: 'Leg day 2', items: [{ slug: 'old_squat' }, { slug: 'Ex.Two' }, { slug: 'new-squat' }] } };
+    const p = await worker('worker_publish', [r, c.a, d, cost]);
+    ok(p.ok && p.slug === 'leg-day' && p.counted === false, 'B7 (2035): published under the old slugs (the notes keep their sheets), a free first Redo', p);
+    const r2 = await addReq(uid, 'https://www.tiktok.com/@g7/video/2'); const c2 = await claimOne();
+    const bad = [];
+    for (const s of ['Bad_Slug', '../x', 'a/b', '/abs', 'old..x', 'old_squat']) bad.push((await worker('worker_publish_begin', [r2, c2.a, [s], 0])).error);
+    ok(bad.every(e => e === 'bad_slugs'), 'B7 (2035): outside a Redo, the strict rule; never « .. », « / » nor an absolute path', bad);
+    await worker('worker_settle', [r2, c2.a, 'release', null, null, 0, {}]);
+  });
+
+  // B8. a restart finds its own files; an orphan folder is traced (2041)
+  await t('B8 2041', async () => {
+    await clean(); const uid = await fresh('g8');
+    const r = await addReq(uid, 'https://www.tiktok.com/@g8/video/1'); const c1 = await claimOne();
+    await worker('worker_publish_begin', [r, c1.a, ['fresh-p'], 0]);
+    await putAs(`${uid}/fresh-p/img/${c1.a}-1.jpg`);
+    await su.query(`update public.request_claims set lease_until = now() - interval '1 s' where request_id = $1`, [r]);
+    const c2 = await claimOne();
+    const b2 = await worker('worker_publish_begin', [r, c2.a, ['fresh-p'], 0]);
+    ok(c2.request?.id === r && b2.ok, 'B8 (2041): after a restart, the next attempt of the same link declares its own folder again', b2);
+    ok((await updAs(`${uid}/fresh-p/img/${c1.a}-1.jpg`)).length === 0 && (await putAs(`${uid}/fresh-p/img/${c2.a}-1.jpg`)).length === 1,
+      'B8 (2041): and writes its own new names there (the earlier attempt\'s files are never written over)');
+    ok((await worker('worker_publish', [r, c2.a, doc('fresh-p'), cost])).ok, 'B8 (2041): then publishes it');
+    const ro = await addReq(uid, 'https://www.tiktok.com/@g8/video/2'); const c3 = await claimOne();
+    await worker('worker_publish_begin', [ro, c3.a, ['orphan-p'], 0]);
+    await putAs(`${uid}/orphan-p/img/${c3.a}-1.jpg`);
+    await worker('worker_settle', [ro, c3.a, 'error', 'processing_failed', 'x', null, {}]);
+    const prov = (await su.query(`select request_id, attempt from public.worker_slugs where user_id = $1 and slug = 'orphan-p'`, [uid])).rows[0];
+    ok(prov?.request_id === ro && prov.attempt === c3.a, 'B8 (2041): the orphan folder is traced to its link and attempt (worker_slugs)', prov);
+    const rn = await addReq(uid, 'https://www.tiktok.com/@g8/video/3'); const c4 = await claimOne();
+    ok((await worker('worker_publish_begin', [rn, c4.a, ['orphan-p'], 0])).error === 'slug_taken', 'B8: another link may not take that folder');
+    await worker('worker_settle', [rn, c4.a, 'release', null, null, 0, {}]);
+  });
+
+  // B9. a free Redo needs its page, and the publish over that page (1820)
+  await t('B9 1820', async () => {
+    await clean(); const uid = await fresh('g9', { videos: 1 });
+    await addReq(uid, 'https://www.tiktok.com/@g9/video/1'); const m = await make();
+    await su.query(`delete from public.sheets where user_id = $1 and slug = $2`, [uid, m.slug]);
+    const rd = await addReq(uid, 'https://www.tiktok.com/@g9/video/1', { note: 'Redo: gone', slug: m.slug });
+    const cg = await claimOne();
+    ok(cg.request === null, 'B9 (1820): at 1 of 1, a Redo of a removed page is no free Redo: it waits', cg.request?.id);
+    if (cg.request) await worker('worker_settle', [cg.request.id, cg.a, 'release', null, null, 0, {}]);
+    await su.query(`update public.account_quotas set max_videos_per_month = 5 where user_id = $1`, [uid]);
+    await su.query(`update public.requests set status = 'done' where id = $1`, [rd]);
+    await addReq(uid, 'https://www.tiktok.com/@g9/video/2'); const m2 = await make();
+    const r2 = await addReq(uid, 'https://www.tiktok.com/@g9/video/2', { note: 'Redo: elsewhere', slug: m2.slug });
+    const c = await claimOne();
+    await worker('worker_publish_begin', [r2, c.a, ['g9-other'], 0]);
+    const p = await worker('worker_publish', [r2, c.a, doc('g9-other'), cost]);
+    const l = (await su.query(`select redo from public.processing_ledger where attempt = $1`, [c.a])).rows[0];
+    ok(c.request?.id === r2 && p.ok && p.counted === true && l.redo === null, 'B9 (1820): a Redo published under another slug leaves its page as it was: counted', { p, l });
+  });
+
+  // B10 and B11. the late cost, usd alone, once (1861); the attempt keeps its account (1724)
+  await t('B10 1861', async () => {
+    await clean(); const uid = await fresh('h10');
+    const r = await addReq(uid, 'https://www.tiktok.com/@h10/video/1'); const c = await claimOne();
+    await su.query(`update public.request_claims set lease_until = now() - interval '1 s' where request_id = $1`, [r]);
+    const c2 = await claimOne();   // the sweep writes « expired », without a cost; the link is claimed again
+    await worker('worker_publish', [r, c.a, doc('late-x'), { usd: 0.4 }]);
+    await worker('worker_settle', [r, c.a, 'error', 'other', 'x', null, { usd: 0.9, calls: 3 }]);
+    const l = (await su.query(`select outcome, usd from public.processing_ledger where attempt = $1`, [c.a])).rows[0];
+    ok(l.outcome === 'expired' && Number(l.usd) === 0.4, 'B10 (1861): a late cost with usd alone is written, once', l);
+    if (c2.request) await worker('worker_settle', [c2.request.id, c2.a, 'release', null, null, 0, {}]);
+  });
+  await t('B11 1724', async () => {
+    await clean(); const uid = await fresh('h11');
+    const r = await addReq(uid, 'https://www.tiktok.com/@h11/video/1'); const c = await claimOne();
+    await worker('worker_publish_begin', [r, c.a, ['h11-a'], 0]);
+    await su.query(`delete from public.requests where id = $1`, [r]);
+    const p = await worker('worker_publish', [r, c.a, doc('h11-a'), cost]);
+    const l = (await su.query(`select outcome, user_id, usd from public.processing_ledger where attempt = $1`, [c.a])).rows[0];
+    ok(p.error === 'lease_lost' && l?.user_id === uid && Number(l.usd) === 0.5, 'B11 (1724): the link removed while it was made: its cost stays with its account', l);
+  });
+
+  // B12, B13, B14. the session (2137, 2154, 2183)
+  await t('B12 B13 B14', async () => {
+    await clean(); const uid = await fresh('h12');
+    await su.query(`insert into public.notes (user_id, slug, body) values ($1, 'session/jambes/1', 'old note')`, [uid]);
+    await su.query(`insert into public.sheets (user_id, slug, theme, "group", title, html) values ($1, 'mobilite', 'strength', 'Legs', 'Mobilité', '<p>x</p>')`, [uid]);
+    await su.query(`insert into public.sessions (user_id, slug, theme, title, items) values ($1, 'leg-day', 'strength', 'Mine', '[]')`, [uid]);
+    const r = await addReq(uid, 'https://www.tiktok.com/@h12/video/1'); const c = await claimOne();
+    ok((await worker('worker_publish_begin', [r, c.a, ['leg-day'], 0])).error === 'slug_taken', 'B14 (2183): a sheet slug that is a session of the account: slug_taken');
+    await worker('worker_publish_begin', [r, c.a, ['h12-a'], 0]);
+    const bad = [];
+    for (const items of [[{}], [{ slug: 5 }], [{ slug: null }], [{ slug: 'nope' }]])
+      bad.push((await worker('worker_publish', [r, c.a, { ...doc('h12-a'), session: { slug: 'h12-ses', theme: 'strength', title: 'S', items } }, cost])).error);
+    ok(bad.every(e => e === 'bad_doc'), 'B12 (2137): a session item without a string slug of the published sheets: bad_doc', bad);
+    ok((await worker('worker_publish', [r, c.a, sesDoc('h12-a', 'jambes'), cost])).error === 'slug_taken', 'B13 (2154): « session/jambes/1 », a numbered note, keeps jambes: slug_taken');
+    ok((await worker('worker_publish', [r, c.a, sesDoc('h12-a', 'mobilite'), cost])).error === 'slug_taken', 'B14 (2183): a session slug that is a sheet of the account: slug_taken');
+    ok((await worker('worker_publish', [r, c.a, sesDoc('h12-a', 'h12-ses'), cost])).ok, 'B12-14: the same publish under a free session slug');
+  });
+
+  // B15. two calls of one claim at once: the second gets the first one's request (1944)
+  await t('B15 1944', async () => {
+    await clean(); const u1 = await fresh('h15'); const u2 = await fresh('h15b');
+    await addReq(u1, 'https://www.tiktok.com/@h15/video/1'); await addReq(u2, 'https://www.tiktok.com/@h15b/video/1');
+    const A = uuid(); await begin2(w); await begin2(w2);
+    const first = await raw(w, 'worker_claim', [A, 300, []]);
+    const second = raw(w2, 'worker_claim', [A, 300, []]).catch(e => ({ exception: e.message }));
+    await wait(300); await w.query('commit');
+    const sec = await second; await w2.query(sec.exception ? 'rollback' : 'commit');
+    ok(first.request && sec.replay === true && sec.request?.id === first.request.id, 'B15 (1944): a replay sent while the claim was open waits, then gets that same request', sec);
+  });
+
+  // B16. the replay of a publish answers in full (1834)
+  await t('B16 1834', async () => {
+    await clean(); const uid = await fresh('h16');
+    await addReq(uid, 'https://www.tiktok.com/@h16/video/1'); const m = await make();
+    const again = await worker('worker_publish', [m.request.id, m.a, doc(m.slug), cost]);
+    ok(again.replay === true && again.slug === m.p.slug && again.used === m.p.used && again.limit === m.p.limit && again.counted === m.p.counted,
+      'B16 (1834): publish replayed: slug, used, limit as the first answer', [m.p, again]);
+  });
+
+  // B17. the owner's stop switch (1708)
+  await t('B17 1708', async () => {
+    await clean(); const uid = await fresh('h17');
+    await addReq(uid, 'https://www.tiktok.com/@h17/video/1');
+    await su.query(`update public.worker_settings set paused = true`);
+    const c = await claimOne();
+    ok(c.request === null && c.stop === 'paused', 'B17 (1708): paused: nothing claimed, stop paused', c);
+  });
+  await clean();
+
+  // ---- 17. Codex pass 2 (PR #158) ---------------------------------------------------------------------------------
+  // Each scenario fails on the schema of 054b924 (the bench before and after is in the PR's comments).
+  await su.query(`update public.worker_settings set paused = false`);   // B17 paused the server; section 14 checks it is kept
+  const ledgerOf = async a => (await su.query('select outcome, usd, cost_reported, reason, user_id from public.processing_ledger where attempt = $1', [a])).rows[0];
+
+  // C1. a « Redo » never replaces a newer version of its page than the one handed to the worker (2339)
+  await t('C1 2339', async () => {
+    await clean(); const uid = await fresh('k1');
+    await addReq(uid, 'https://www.tiktok.com/@k1/video/1'); const m = await make();
+    const rr = await addReq(uid, 'https://www.tiktok.com/@k1/video/1', { note: 'Redo: the knees', slug: m.slug });
+    const c = await claimOne();
+    ok(c.request?.id === rr && typeof c.page_version === 'string' && c.page_version.length === 32, 'C1 (2339): the claim of a Redo gives the page\'s version', c.page_version);
+    await worker('worker_publish_begin', [rr, c.a, [m.slug], 0]);
+    await su.query(`update public.sheets set title = 'Mac fixed' where user_id = $1 and slug = $2`, [uid, m.slug]);   // the computer republishes
+    const p = await worker('worker_publish', [rr, c.a, doc(m.slug, { title: 'Worker' }), cost]);
+    const title = (await su.query(`select title from public.sheets where user_id = $1 and slug = $2`, [uid, m.slug])).rows[0].title;
+    ok(p.error === 'stale_page' && title === 'Mac fixed' && (await reqRow(rr)).status === 'processing' && !(await ledgerOf(c.a)),
+      'C1 (2339): the sheet changed after the claim → stale_page, the newer version kept, nothing written', { p, title });
+    await worker('worker_settle', [rr, c.a, 'release', null, null, 0, {}]);
+    await su.query(`update public.requests set status = 'done' where id = $1`, [rr]);
+    // the same for a session
+    await su.query(`insert into public.sessions (user_id, slug, theme, title, items, origin) values ($1, 'k1-day', 'strength', 'Day', $2, 'video')`,
+      [uid, JSON.stringify([{ slug: m.slug }])]);
+    const rs = await addReq(uid, 'https://www.tiktok.com/@k1/video/2', { note: 'Redo: order', slug: 'session/k1-day' });
+    const cs = await claimOne();
+    await worker('worker_publish_begin', [rs, cs.a, [m.slug], 0]);
+    await su.query(`update public.sessions set title = 'Phone renamed' where user_id = $1 and slug = 'k1-day'`, [uid]);
+    const ps = await worker('worker_publish', [rs, cs.a, sesDoc(m.slug, 'k1-day'), cost]);
+    const st = (await su.query(`select title from public.sessions where user_id = $1 and slug = 'k1-day'`, [uid])).rows[0].title;
+    ok(cs.request?.id === rs && ps.error === 'stale_page' && st === 'Phone renamed', 'C1 (2339): the session changed after the claim → stale_page, the session kept', { ps, st });
+    await worker('worker_settle', [rs, cs.a, 'release', null, null, 0, {}]);
+  });
+
+  // C2. every file the worker writes carries its attempt's whole uuid: a file of the computer is never replaced (2253)
+  await t('C2 2253', async () => {
+    await clean(); const uid = await fresh('k2');
+    const r = await addReq(uid, 'https://www.tiktok.com/@k2/video/1'); const c = await claimOne();
+    ok((await worker('worker_publish_begin', [r, c.a, ['k2-free'], 0])).ok, 'C2 (2253): begin accepted on a free folder');
+    await su.query(`insert into storage.objects (bucket_id, name, metadata) values ('sheets', $1, '{"size": "5"}')`, [`${uid}/k2-free/img/1.jpg`]);   // rb.py publish uploads first
+    ok((await updAs(`${uid}/k2-free/img/1.jpg`)).length === 0, 'C2 (2253): the computer\'s img/1.jpg in a declared folder is never written over (update refused)');
+    ok(/42501|row-level security/.test(await err(() => putAs(`${uid}/k2-free/img/2.jpg`))), 'C2 (2253): a name without the attempt\'s uuid refused, even in a free folder');
+    ok(/42501|row-level security/.test(await err(() => putAs(`${uid}/k2-free/img/${c.a.slice(0, 8)}-1.jpg`))), 'C2 (2253): eight characters of the attempt are not enough');
+    ok((await putAs(`${uid}/k2-free/img/${c.a}-1.jpg`)).length === 1, 'C2 (2253): « <attempt uuid>-1.jpg » written');
+    const bad = await worker('worker_publish', [r, c.a, doc('k2-free', { html: '<img src="img/1.jpg">' }), cost]);
+    const badT = await worker('worker_publish', [r, c.a, doc('k2-free', { thumbnail: 'img/1.jpg' }), cost]);
+    ok(bad.error === 'bad_doc' && badT.error === 'bad_doc', 'C2 (2253): a page pointing to a photo that is not this attempt\'s: bad_doc', [bad, badT]);
+    const p = await worker('worker_publish', [r, c.a, doc('k2-free', { html: `<img src="img/${c.a}-1.jpg">`, thumbnail: `img/${c.a}-1.jpg` }), cost]);
+    ok(p.ok, 'C2 (2253): published with its own names', p);
+  });
+
+  // C3. a renewal still open and a claim at once: never two live leases of one account (2003)
+  await t('C3 2003', async () => {
+    await clean(); const uid = await fresh('k3');
+    const r1 = await addReq(uid, 'https://www.tiktok.com/@k3/video/1'); const c1 = await claimOne();
+    const r2 = await addReq(uid, 'https://www.tiktok.com/@k3/video/2');
+    await su.query(`update public.request_claims set lease_until = clock_timestamp() + interval '1 s' where request_id = $1`, [r1]);
+    await begin2(w2);
+    const hb = await raw(w2, 'worker_heartbeat', [r1, c1.a, 300]);   // renewed, not committed yet
+    await wait(1300);   // the lease as committed has ended
+    const c2 = await claimOne();
+    await w2.query('commit');
+    const live = (await su.query(`select count(*)::int n from public.request_claims where user_id = $1 and lease_until > now()`, [uid])).rows[0].n;
+    ok(c1.request?.id === r1 && hb.ok && c2.request === null && live === 1,
+      'C3 (2003): a claim while a heartbeat of the account is open takes nothing of that account; one live lease after both', { hb, c2: c2.request?.id, live });
+    if (c2.request) await worker('worker_settle', [c2.request.id, c2.a, 'release', null, null, 0, {}]);
+    await worker('worker_settle', [r1, c1.a, 'release', null, null, 0, {}]);
+    void r2;
+  });
+
+  // C4. a request with another request's attempt: an error, nothing written (2122)
+  await t('C4 2122', async () => {
+    await clean(); const ua = await fresh('k4a'); const ub = await fresh('k4b');
+    const ra = await addReq(ua, 'https://www.tiktok.com/@k4a/video/1'); const rb = await addReq(ub, 'https://www.tiktok.com/@k4b/video/1');
+    const ca = await claimOne(); const cb = await claimOne();
+    const pw = await worker('worker_publish', [rb, ca.a, doc('k4-x'), cost]);
+    const sw = await worker('worker_settle', [rb, ca.a, 'error', 'other', 'x', null, cost]);
+    const none = !(await ledgerOf(ca.a));
+    await worker('worker_publish_begin', [ra, ca.a, ['k4-a'], 0]);
+    const pa = await worker('worker_publish', [ra, ca.a, doc('k4-a'), cost]);
+    ok(ca.request?.id === ra && cb.request?.id === rb && pw.error === 'bad_attempt' && sw.error === 'bad_attempt' && none && pa.ok && !pa.replay,
+      'C4 (2122): publish and settle with B\'s request and A\'s attempt: bad_attempt, no ledger row; A then publishes', { pw, sw, none, pa });
+    await worker('worker_settle', [rb, cb.a, 'release', null, null, 0, {}]);
+  });
+
+  // C5. a late publish that waited while the sweep ended its lease: its cost is written (2279)
+  await t('C5 2279', async () => {
+    await clean(); const uid = await fresh('k5');
+    const r = await addReq(uid, 'https://www.tiktok.com/@k5/video/1'); const c = await claimOne();
+    await su.query(`update public.request_claims set lease_until = now() - interval '1 s' where request_id = $1`, [r]);
+    await begin2(w2);
+    const cl = await raw(w2, 'worker_claim', [uuid(), 300, []]);   // its sweep ends c's lease (the row locked) and claims the link again
+    const late = worker('worker_publish', [r, c.a, doc('k5-late'), cost]).catch(e => ({ exception: e.message }));
+    await wait(300); await w2.query('commit');
+    const p = await late; const l = await ledgerOf(c.a);
+    ok(p.error === 'lease_lost' && l?.outcome === 'expired' && Number(l.usd) === 0.5 && l.cost_reported,
+      'C5 (2279): the publish woke after the sweep: lease_lost, and its cost is in the ledger', { p, l });
+    const again = await worker('worker_settle', [r, c.a, 'release', null, null, 0, { usd: 0 }]);
+    ok(again.replay === true && Number((await ledgerOf(c.a)).usd) === 0.5, 'C5 (2279): a later call never replaces the known cost by zero');
+    if (cl.request) await worker('worker_settle', [cl.request.id, cl.attempt, 'release', null, null, 0, {}]);
+  });
+
+  // C6. « Do it on my computer » on an account the server no longer serves: the link stays for the computer (2062)
+  await t('C6 2062', async () => {
+    await clean(); const uid = await fresh('k6');
+    await su.query(`update public.worker_settings set max_attempts = 1`);
+    const r = await addReq(uid, 'https://www.tiktok.com/@k6/video/1'); const c = await claimOne();
+    const s = await worker('worker_settle', [r, c.a, 'retry', 'fetch_blocked', 'blocked', 0, {}]);
+    await su.query(`update public.worker_settings set max_attempts = 4`);
+    await su.query(`update public.request_claims set manual_retries = 2 where request_id = $1`, [r]);
+    await su.query(`update public.account_quotas set served = false where user_id = $1`, [uid]);
+    await su.query(`update public.requests set status = 'queued', reason = null where id = $1`, [r]);
+    const cx = await claimOne(); const row = await reqRow(r);
+    ok(s.spent === true && cx.request === null && row.status === 'queued',
+      'C6 (2062): not served any more, the link put back in the queue stays queued for the computer (no error written by the server)', { s, row });
+    await su.query(`update public.account_quotas set served = true where user_id = $1`, [uid]);
+  });
+
+  // C7. a final error never shows « We're retrying » (2428)
+  await t('C7 2428', async () => {
+    await clean(); const uid = await fresh('k7');
+    const got = [];
+    for (const reason of ['processing_failed', 'fetch_blocked', 'daily_cap', 'private']) {
+      const r = await addReq(uid, 'https://www.tiktok.com/@k7/video/' + reason); const c = await claimOne();
+      await worker('worker_settle', [r, c.a, 'error', reason, 'It went wrong', null, {}]);
+      const row = await reqRow(r);
+      got.push([row.status, row.reason, (await ledgerOf(c.a)).reason]);
+    }
+    ok(JSON.stringify(got) === JSON.stringify([['error', 'other', 'processing_failed'], ['error', 'other', 'fetch_blocked'], ['error', 'other', 'daily_cap'], ['error', 'private', 'private']]),
+      'C7 (2428): a final error with a retry reason shows other (« Try again »); the ledger keeps the worker\'s reason', got);
+  });
+
+  // C8. worker_add_theme: the notebook a video needs, as rb.py add-theme (2317)
+  await t('C8 2317', async () => {
+    await clean(); const uid = await fresh('k8');
+    const r = await addReq(uid, 'https://www.tiktok.com/@k8/video/1'); const c = await claimOne();
+    const add = th => worker('worker_add_theme', [r, c.a, th]);
+    const desc = 'Vaults, precision jumps, wall runs and rolls.';
+    const kite = await add({ id: 'kitesurf' });
+    const pk = await add({ title: 'Parkour', description: desc });
+    const pk2 = await add({ title: ' Parkour ', description: desc });
+    const eq = await add({ title: 'Équilibre avancé', description: desc });
+    const errs = [await add({ title: 'Yoga & Stretching', description: desc }), await add({ title: 'Kitesurf', description: desc }),
+                  await add({ title: 'Short', description: 'too short' }), await add({ id: 'nope' }), await add({ id: 'kitesurf', title: 'x', description: desc })];
+    ok(kite.ok && kite.added && kite.theme.builtin && kite.theme.title === 'Kitesurf' && kite.theme.groups.length === 6, 'C8 (2317): a built-in notebook, from the library', kite);
+    ok(pk.ok && pk.added && pk.theme.id === 'custom-parkour' && !pk.theme.builtin && pk.theme.description === desc && pk2.ok && pk2.added === false,
+      'C8 (2317): a notebook of the account\'s own: custom-parkour; again: answered as it is', [pk, pk2]);
+    ok(eq.theme?.id === 'custom-equilibre-avance', 'C8 (2317): its id slugified as rb.py does', eq);
+    ok(JSON.stringify(errs.map(e => [e.error, e.id])) === JSON.stringify([['builtin', 'yoga'], ['builtin', 'kitesurf'], ['bad_theme', undefined], ['bad_theme', undefined], ['bad_theme', undefined]]),
+      'C8 (2317): a built-in title → builtin (+id); a short description, an unknown id, a mixed shape → bad_theme', errs);
+    const pos = (await su.query(`select id, position from public.user_themes where user_id = $1 order by position`, [uid])).rows.map(x => x.id);
+    ok(JSON.stringify(pos) === JSON.stringify(['strength', 'kitesurf', 'custom-parkour', 'custom-equilibre-avance']), 'C8: each one after the last', pos);
+    await worker('worker_publish_begin', [r, c.a, ['k8-vault'], 0]);
+    const p = await worker('worker_publish', [r, c.a, { sheets: [{ ...doc('k8-vault').sheets[0], theme: 'custom-parkour' }] }, cost]);
+    ok(p.ok, 'C8 (2317): the sheet published in the new notebook (no unknown_theme)', p);
+    ok((await add({ id: 'golf' })).error === 'lease_lost', 'C8: once the lease ended, nothing added');
+    const o = await fresh('k8b'); await su.query(`delete from public.user_themes where user_id = $1`, [o]);
+    const ro = await addReq(o, 'https://www.tiktok.com/@k8b/video/1'); const co = await claimOne();
+    ok((await worker('worker_add_theme', [ro, co.a, { id: 'golf' }])).error === 'no_themes' && (await worker('worker_add_theme', [r, co.a, { id: 'golf' }])).error === 'bad_attempt',
+      'C8: an account with no notebook yet gets none (no_themes); another request\'s attempt: bad_attempt');
+    await worker('worker_settle', [ro, co.a, 'release', null, null, 0, {}]);
+    ok(/^42501/.test(await err(() => user('a', 'select public.worker_add_theme($1, $2, $3)', [r, c.a, { id: 'golf' }]))), 'C8: a user cannot call worker_add_theme');
+  });
+
+  // C9. a Redo keeps the page's older slugs, accents included, when they are a safe path component (1854)
+  await t('C9 1854', async () => {
+    await clean(); const uid = await fresh('k9');
+    const src = JSON.stringify({ url: 'https://www.tiktok.com/@k9/video/1' });   // one video (pass 3, 1903)
+    for (const s of ['équilibre', 'k9-two']) await su.query(`insert into public.sheets (user_id, slug, theme, "group", title, html, source) values ($1, $2, 'strength', 'Legs', $2, '<p>old</p>', $3)`, [uid, s, src]);
+    await su.query(`insert into public.sessions (user_id, slug, theme, title, items, origin, source) values ($1, 'k9-day', 'strength', 'Day', $2, 'video', $3)`,
+      [uid, JSON.stringify([{ slug: 'équilibre' }, { slug: 'k9-two' }, { slug: '../x' }, { slug: 'a/b' }, { slug: 'tab\tx' }]), src]);
+    const r = await addReq(uid, 'https://www.tiktok.com/@k9/video/1', { note: 'Redo: x', slug: 'session/k9-day' });
+    const c = await claimOne();
+    const pageSlugs = (c.page?.sheets || []).map(s => s.slug);
+    const bad = [];
+    for (const s of ['../x', 'a/b', 'tab\tx', '.', '']) bad.push((await worker('worker_publish_begin', [r, c.a, [s], 0])).error);
+    // pass 3 (1865): « équilibre » is no Storage key, so no photo goes there (S1-fix3 scenario D7); its text can be redone
+    const b = await worker('worker_publish_begin', [r, c.a, ['k9-two'], 0]);
+    ok(pageSlugs.includes('équilibre') && b.ok, 'C9 (1854): the page comes with « équilibre », and begin accepts the folder k9-two', { pageSlugs, b });
+    ok(bad.every(e => e === 'bad_slugs'), 'C9 (1854): never « / », « .. », a control character, « . » nor an empty slug', bad);
+    ok((await putAs(`${uid}/k9-two/img/${c.a}-1.jpg`)).length === 1, 'C9 (1854): storage takes k9-two/img/<new name>');
+    const d = { sheets: [{ ...doc('équilibre').sheets[0], thumbnail: null }, doc('k9-two').sheets[0]],
+                session: { slug: 'k9-day', theme: 'strength', title: 'Day 2', items: [{ slug: 'équilibre' }, { slug: 'k9-two' }] } };
+    const p = await worker('worker_publish', [r, c.a, d, cost]);
+    ok(p.ok && p.counted === false, 'C9 (1854): published under its old slugs, the link with its notes kept', p);
+  });
+
+  // C10. a new slug never takes a route of the app (2147)
+  await t('C10 2147', async () => {
+    await clean(); const uid = await fresh('k10');
+    const r = await addReq(uid, 'https://www.tiktok.com/@k10/video/1'); const c = await claimOne();
+    const res = [];
+    for (const s of ['settings', 'welcome', 'search', 'demo', 's-abcdefghijklmnopqrstuv']) res.push((await worker('worker_publish_begin', [r, c.a, [s], 0])).error);
+    ok(res.every(e => e === 'bad_slugs'), 'C10 (2147): settings, welcome, search, demo and a share token (#s-<22>) refused as new slugs', res);
+    await worker('worker_publish_begin', [r, c.a, ['k10-a'], 0]);
+    const ps = await worker('worker_publish', [r, c.a, sesDoc('k10-a', 'welcome'), cost]);
+    ok(ps.error === 'bad_doc', 'C10 (2147): nor as a new session slug', ps);
+    ok((await worker('worker_publish', [r, c.a, sesDoc('k10-a', 'k10-day'), cost])).ok, 'C10: the same publish under a free slug');
+  });
+
+  // ---- 18. Codex pass 3 (PR #158) ---------------------------------------------------------------------------------
+  // Each scenario fails on the schema of 4c2027c (the bench before and after is in the PR's comments).
+  const sheetOf = async (uid, slug) => (await su.query('select title, html, thumbnail, source from public.sheets where user_id = $1 and slug = $2', [uid, slug])).rows[0];
+  const sheetRow = (uid, slug, extra = {}) => su.query(
+    `insert into public.sheets (user_id, slug, theme, "group", title, html, thumbnail, source) values ($1, $2, 'strength', 'Legs', $3, $4, $5, $6)`,
+    [uid, slug, extra.title ?? slug, extra.html ?? '<p>old</p>', extra.thumbnail ?? '', JSON.stringify(extra.source ?? {})]);
+  const sessionRow = (uid, slug, items, source = {}, origin = 'video') => su.query(
+    `insert into public.sessions (user_id, slug, theme, title, items, origin, source) values ($1, $2, 'strength', 'Day', $3, $4, $5)`,
+    [uid, slug, JSON.stringify(items.map(s => ({ slug: s }))), origin, JSON.stringify(source)]);
+
+  // D1. a Redo whose page is deleted after the claim recreates nothing (2339)
+  await t('D1 2339', async () => {
+    await clean(); const uid = await fresh('d1');
+    await addReq(uid, 'https://www.tiktok.com/@d1/video/1'); const m = await make();
+    const rr = await addReq(uid, 'https://www.tiktok.com/@d1/video/1', { note: 'Redo: the knees', slug: m.slug });
+    const c = await claimOne();
+    ok(c.request?.id === rr && typeof c.page_version === 'string', 'D1 (2339): the Redo is claimed with its page\'s version', c.page_version);
+    ok((await worker('worker_publish_begin', [rr, c.a, [m.slug], 0])).ok, 'D1: begin accepted while the page is there');
+    await su.query(`delete from public.sheets where user_id = $1 and slug = $2`, [uid, m.slug]);   // deleted on the iPhone
+    const p = await worker('worker_publish', [rr, c.a, doc(m.slug, { title: 'Worker' }), cost]);
+    ok(p.error === 'stale_page' && !(await sheetOf(uid, m.slug)) && (await reqRow(rr)).status === 'processing' && !(await ledgerOf(c.a)),
+      'D1 (2339): the sheet deleted after the claim → stale_page, nothing made again, nothing counted', p);
+    await worker('worker_settle', [rr, c.a, 'release', null, null, 0, {}]);
+    await su.query(`update public.requests set status = 'done' where id = $1`, [rr]);
+    // a session: deleted after the claim, before the begin
+    await sheetRow(uid, 'd1-a', { source: { url: 'https://www.tiktok.com/@d1/video/2' } });
+    await sessionRow(uid, 'd1-day', ['d1-a'], { url: 'https://www.tiktok.com/@d1/video/2' });
+    const rs = await addReq(uid, 'https://www.tiktok.com/@d1/video/2', { note: 'Redo: order', slug: 'session/d1-day' });
+    const cs = await claimOne();
+    await su.query(`delete from public.sessions where user_id = $1 and slug = 'd1-day'`, [uid]);
+    const bs = await worker('worker_publish_begin', [rs, cs.a, ['d1-a'], 0]);
+    const ps = await worker('worker_publish', [rs, cs.a, sesDoc('d1-a', 'd1-day'), cost]);
+    const back = (await su.query(`select count(*)::int n from public.sessions where user_id = $1 and slug = 'd1-day'`, [uid])).rows[0].n;
+    ok(cs.request?.id === rs && bs.error === 'stale_page' && ps.error === 'stale_page' && back === 0,
+      'D1 (2339): the session deleted after the claim → begin and publish answer stale_page, the session is not made again', { bs, ps, back });
+    await worker('worker_settle', [rs, cs.a, 'release', null, null, 0, {}]);
+  });
+
+  // D2. a session's Redo rewrites only the sheets of the session's own video (1903)
+  await t('D2 1903', async () => {
+    await clean(); const uid = await fresh('d2');
+    await sheetRow(uid, 'd2-a', { source: { url: 'https://www.tiktok.com/@d2/video/1' } });
+    await sheetRow(uid, 'd2-other', { title: 'From elsewhere', source: { url: 'https://www.tiktok.com/@d2/video/9' } });
+    await sessionRow(uid, 'd2-day', ['d2-a', 'd2-other'], { url: ' https://www.tiktok.com/@d2/video/1/' });   // as rb.py compares: trimmed, no trailing /
+    const r = await addReq(uid, 'https://www.tiktok.com/@d2/video/1', { note: 'Redo: x', slug: 'session/d2-day' });
+    const c = await claimOne();
+    const mine = (c.page?.sheets || []).map(s => s.slug), ro = (c.page?.read_only || []).map(s => s.slug);
+    ok(JSON.stringify(mine) === '["d2-a"]' && JSON.stringify(ro) === '["d2-other"]',
+      'D2 (1903): the claim gives d2-a to rewrite and d2-other (« Add to session » from another video) read-only', { mine, ro });
+    const b1 = await worker('worker_publish_begin', [r, c.a, ['d2-a', 'd2-other'], 0]);
+    ok(b1.error === 'slug_taken' && JSON.stringify(b1.slugs) === '["d2-other"]', 'D2 (1903): begin refuses the other video\'s folder', b1);
+    ok((await worker('worker_publish_begin', [r, c.a, ['d2-a'], 0])).ok, 'D2: begin takes the session\'s own sheet');
+    const items = { slug: 'd2-day', theme: 'strength', title: 'Day 2', items: [{ slug: 'd2-a' }, { slug: 'd2-other' }] };
+    const p1 = await worker('worker_publish', [r, c.a, { sheets: [doc('d2-a').sheets[0], doc('d2-other', { title: 'Rewritten' }).sheets[0]], session: items }, cost]);
+    ok(p1.error === 'bad_doc' && (await sheetOf(uid, 'd2-other')).title === 'From elsewhere',
+      'D2 (1903): a publish that rewrites the other video\'s sheet → bad_doc, the sheet untouched', p1);
+    const p2 = await worker('worker_publish', [r, c.a, { sheets: [doc('d2-a').sheets[0]], session: items }, cost]);
+    const st = (await su.query(`select items from public.sessions where user_id = $1 and slug = 'd2-day'`, [uid])).rows[0].items.map(i => i.slug);
+    ok(p2.ok && (await sheetOf(uid, 'd2-other')).title === 'From elsewhere' && JSON.stringify(st) === '["d2-a","d2-other"]',
+      'D2 (1903): the Redo rewrites d2-a and keeps d2-other in the items, read-only', { p2, st });
+  });
+
+  // D3. a Redo keeps the share marks the backend wrote in source (2422)
+  await t('D3 2422', async () => {
+    await clean(); const uid = await fresh('d3');
+    const url = 'https://www.tiktok.com/@d3/video/1';
+    await sheetRow(uid, 'd3-s', { source: { url, share: 'S'.repeat(22), shared_by: 'Ann' } });
+    await sessionRow(uid, 'd3-day', ['d3-s'], { url, share: 'T'.repeat(22), share_state: 'done', share_kind: 'session' });
+    const r = await addReq(uid, url, { note: 'Redo: x', slug: 'session/d3-day' });
+    const c = await claimOne();
+    await worker('worker_publish_begin', [r, c.a, ['d3-s', 'd3-new'], 0]);
+    const p = await worker('worker_publish', [r, c.a, {
+      sheets: [doc('d3-s', { source: { url, author: 'X' } }).sheets[0], doc('d3-new', { source: { url, share: 'evil' } }).sheets[0]],
+      session: { slug: 'd3-day', theme: 'strength', title: 'Day 2', source: { url, platform: 'tiktok', share: 'evil', share_state: 'copying' },
+                 items: [{ slug: 'd3-s' }, { slug: 'd3-new' }] } }, cost]);
+    const ss = (await su.query(`select source from public.sessions where user_id = $1 and slug = 'd3-day'`, [uid])).rows[0].source;
+    const s1 = (await sheetOf(uid, 'd3-s')).source, s2 = (await sheetOf(uid, 'd3-new'))?.source;
+    ok(p.ok && ss.share === 'T'.repeat(22) && ss.share_state === 'done' && ss.share_kind === 'session' && ss.platform === 'tiktok',
+      'D3 (2422): the session keeps share, share_state and share_kind; the worker\'s other keys are written', { p, ss });
+    ok(s1?.share === 'S'.repeat(22) && s1?.shared_by === 'Ann' && s1?.author === 'X', 'D3 (2422): the sheet keeps share and shared_by', s1);
+    ok(s2 && !('share' in s2) && s2.url === url, 'D3 (2422): a new sheet never takes a share mark from the worker', s2);
+  });
+
+  // D4. a new slug is never a notebook's id, the account's or a built-in one (2385)
+  await t('D4 2385', async () => {
+    await clean(); const uid = await fresh('d4');
+    await su.query(`insert into public.user_themes (user_id, id, title) values ($1, 'custom-legs', 'Legs')`, [uid]);
+    const r = await addReq(uid, 'https://www.tiktok.com/@d4/video/1'); const c = await claimOne();
+    const res = [];
+    for (const s of ['strength', 'custom-legs', 'yoga', 'kitesurf']) res.push((await worker('worker_publish_begin', [r, c.a, [s], 0])).error);
+    ok(res.every(e => e === 'slug_taken'), 'D4 (2385): begin refuses strength, custom-legs (the account\'s) and yoga, kitesurf (built-in)', res);
+    ok((await worker('worker_publish_begin', [r, c.a, ['d4-ok'], 0])).ok, 'D4: a free slug accepted');
+    const ps = [];
+    for (const s of ['custom-legs', 'strength', 'golf']) ps.push((await worker('worker_publish', [r, c.a, sesDoc('d4-ok', s), cost])).error);
+    ok(ps.every(e => e === 'slug_taken'), 'D4 (2385): nor as a new session slug', ps);
+    ok((await worker('worker_publish', [r, c.a, sesDoc('d4-ok', 'd4-day'), cost])).ok, 'D4: the same publish under a free session slug');
+  });
+
+  // D5. a slug still used in practice_log or in a session's items is taken (2192)
+  await t('D5 2192', async () => {
+    await clean(); const uid = await fresh('d5');
+    await su.query(`insert into public.practice_log (user_id, slug, text) values ($1, 'd5-gone', '12 kg'), ($1, 'session/d5-old', '')`, [uid]);
+    await sessionRow(uid, 'd5-mine', ['d5-item'], {}, 'user');   // the sheet d5-item was deleted, the session still lists it
+    const r = await addReq(uid, 'https://www.tiktok.com/@d5/video/1'); const c = await claimOne();
+    const res = [];
+    for (const s of ['d5-gone', 'd5-item']) res.push((await worker('worker_publish_begin', [r, c.a, [s], 0])).error);
+    ok(res.every(e => e === 'slug_taken'), 'D5 (2192): begin refuses a slug with practice dates, and one a session still lists', res);
+    await worker('worker_publish_begin', [r, c.a, ['d5-new'], 0]);
+    const p1 = await worker('worker_publish', [r, c.a, sesDoc('d5-new', 'd5-old'), cost]);
+    ok(p1.error === 'slug_taken', 'D5 (2192): a session slug with practice dates (session/d5-old) is taken', p1);
+    ok((await worker('worker_publish', [r, c.a, sesDoc('d5-new', 'd5-s'), cost])).ok, 'D5: the same publish under a free session slug');
+  });
+
+  // D6. a sheet's card is a photo of the version published (2412)
+  await t('D6 2412', async () => {
+    await clean(); const uid = await fresh('d6');
+    const r = await addReq(uid, 'https://www.tiktok.com/@d6/video/1'); const c = await claimOne();
+    await worker('worker_publish_begin', [r, c.a, ['d6-a'], 0]);
+    const html = `<p><img src="img/${c.a}-1.jpg"></p>`;
+    const n1 = await worker('worker_publish', [r, c.a, doc('d6-a', { html, thumbnail: null }), cost]);
+    const n2 = await worker('worker_publish', [r, c.a, doc('d6-a', { html, thumbnail: 'img/thumb.jpg' }), cost]);
+    ok(n1.error === 'bad_doc' && n2.error === 'bad_doc', 'D6 (2412): a new sheet with no card, or img/thumb.jpg, → bad_doc', { n1, n2 });
+    const n3 = await worker('worker_publish', [r, c.a, doc('d6-a', { html, thumbnail: `img/${c.a}-1.jpg` }), cost]);
+    ok(n3.ok && (await sheetOf(uid, 'd6-a')).thumbnail === `img/${c.a}-1.jpg`, 'D6 (2412): with a card of its attempt, published', n3);
+    // a Redo whose photos change
+    await sheetRow(uid, 'd6-r', { html: '<img src="img/1.jpg"><img src="img/2.jpg">', thumbnail: 'img/1.jpg', source: { url: 'https://www.tiktok.com/@d6/video/2' } });
+    const rr = await addReq(uid, 'https://www.tiktok.com/@d6/video/2', { note: 'Redo: x', slug: 'd6-r' });
+    const cr = await claimOne();
+    await worker('worker_publish_begin', [rr, cr.a, ['d6-r'], 0]);
+    const nw = `<img src="img/2.jpg"><img src="img/${cr.a}-1.jpg">`;
+    const r1 = await worker('worker_publish', [rr, cr.a, doc('d6-r', { html: `<img src="img/${cr.a}-1.jpg">`, thumbnail: null }), cost]);
+    const r2 = await worker('worker_publish', [rr, cr.a, doc('d6-r', { html: nw, thumbnail: 'img/1.jpg' }), cost]);
+    const r3 = await worker('worker_publish', [rr, cr.a, doc('d6-r', { html: nw + '<img src="img/9.jpg">', thumbnail: 'img/2.jpg' }), cost]);
+    ok(r1.error === 'bad_doc' && r2.error === 'bad_doc' && r3.error === 'bad_doc' && (await sheetOf(uid, 'd6-r')).thumbnail === 'img/1.jpg',
+      'D6 (2412): Redo, photos changed: the old card no longer shown (left out, or named) → bad_doc; a photo the page never had → bad_doc', { r1, r2, r3 });
+    const r4 = await worker('worker_publish', [rr, cr.a, doc('d6-r', { html: nw, thumbnail: 'img/2.jpg' }), cost]);
+    const s4 = await sheetOf(uid, 'd6-r');
+    ok(r4.ok && s4.thumbnail === 'img/2.jpg' && s4.html === nw, 'D6 (2412): Redo: the card is an old photo still shown → published', { r4, s4 });
+  });
+
+  // D7. a folder Storage refuses as a key: begin answers bad_slug; the text can still be redone (1865)
+  await t('D7 1865', async () => {
+    await clean(); const uid = await fresh('d7');
+    await sheetRow(uid, 'équilibre', { html: '<p><img src="img/1.jpg"></p>', thumbnail: 'img/1.jpg', source: { url: 'https://www.tiktok.com/@d7/video/1' } });
+    const r = await addReq(uid, 'https://www.tiktok.com/@d7/video/1', { note: 'Redo: words', slug: 'équilibre' });
+    const c = await claimOne();
+    const b = await worker('worker_publish_begin', [r, c.a, ['équilibre'], 1000]);
+    ok(c.request?.id === r && b.error === 'bad_slug' && JSON.stringify(b.slugs) === '["équilibre"]', 'D7 (1865): begin on « équilibre » → bad_slug', b);
+    const p1 = await worker('worker_publish', [r, c.a, doc('équilibre', { html: `<p><img src="img/${c.a}-1.jpg"></p>`, thumbnail: null }), cost]);
+    ok(p1.error === 'bad_doc', 'D7: no new photo in a folder no begin accepted', p1);
+    const p2 = await worker('worker_publish', [r, c.a, doc('équilibre', { html: '<p>New words <img src="img/1.jpg"></p>', thumbnail: null }), cost]);
+    const s = await sheetOf(uid, 'équilibre');
+    ok(p2.ok && p2.counted === false && s.html === '<p>New words <img src="img/1.jpg"></p>' && s.thumbnail === 'img/1.jpg',
+      'D7 (1865): the Redo of the text alone, with no begin, is published (its photo and card kept, free)', { p2, s });
+    const okKey = (await su.query(`select array_agg(public.p10_storage_ok(x) order by i) a from unnest($1::text[]) with ordinality u(x, i)`,
+      [['Ex.Two', "it's (1)", 'a&b=c;d:e+f,g?h@i$j*k!l', 'équilibre', 'a%b', 'a#b', 'a[b]', '']])).rows[0].a;
+    ok(JSON.stringify(okKey) === '[true,true,true,false,false,false,false,false]', 'D7 (1865): the Storage key rule of limits.ts (VALID_OBJECT_KEY), one folder', okKey);
+  });
+
+  // D8. « Do it on my computer » after needs_computer leaves the link to the Mac; « Try again » after another reason does not (2087)
+  await t('D8 2087', async () => {
+    await clean(); const uid = await fresh('d8');
+    const r = await addReq(uid, 'https://www.instagram.com/reel/EXAMPLE0081');
+    const c = await claimOne();
+    await worker('worker_settle', [r, c.a, 'error', 'needs_computer', 'Instagram asked for a sign-in', null, { usd: 0.01 }]);
+    await su.query(`update public.requests set status = 'queued', reason = null where id = $1`, [r]);   // the app: « Do it on my computer »
+    const c2 = await claimOne();
+    ok(c.request?.id === r && c2.request === null && (await reqRow(r)).status === 'queued',
+      'D8 (2087): requeued after needs_computer → the server leaves it queued for the Mac', { c2: c2.request?.id, row: await reqRow(r) });
+    await su.query(`update public.request_claims set manual_retries = 2 where request_id = $1`, [r]);
+    const c3 = await claimOne();
+    ok(c3.request === null && (await reqRow(r)).status === 'queued', 'D8 (2087): nor shown as an error after two rounds: it stays for rb.py claim', await reqRow(r));
+    const r2 = await addReq(uid, 'https://www.instagram.com/reel/EXAMPLE0082');
+    const d = await claimOne();
+    await worker('worker_settle', [r2, d.a, 'error', 'private', 'Private account', null, {}]);
+    await su.query(`update public.requests set status = 'queued', reason = null where id = $1`, [r2]);   // « Try again »
+    const d2 = await claimOne();
+    ok(d.request?.id === r2 && d2.request?.id === r2, 'D8 (2087): « Try again » after another reason: the server takes it again', d2.request?.id);
+    await worker('worker_settle', [r2, d2.a, 'release', null, null, 0, {}]);
+    await su.query(`update public.requests set status = 'done' where id = $1`, [r]);
+  });
+  await clean();
+  await su.query(`update public.worker_settings set paused = true`);
+
+  // ---- 14. the file replayed with data, too_long rows included --------------------------------------------------------
+  await su.query(schema);
+  ok((await su.query(`select count(*)::int n from public.requests where reason = 'too_long'`)).rows[0].n === 1, 'schema.sql replayed a third time over the data (a too_long row in requests): no error');
+  ok((await su.query(`select count(*)::int n from public.worker_settings`)).rows[0].n === 1 &&
+     Number((await su.query(`select month_cap_usd from public.worker_settings`)).rows[0].month_cap_usd) === 780, 'replay: worker_settings kept, one row');
+  ok((await su.query(`select paused from public.worker_settings`)).rows[0]?.paused === true, 'B17 (1708): replay: the owner\'s stop (paused) is kept');
+  await su.query(`update public.worker_settings set paused = false`);
+
+  // ---- 15. the role's rights -------------------------------------------------------------------------------------
+  const direct = (await su.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public' and exists (select 1 from aclexplode(p.proacl) a where a.grantee = 'reelbook_worker'::regrole and a.privilege_type = 'EXECUTE') order by 1`)).rows.map(r => r.proname);
+  ok(JSON.stringify(direct) === JSON.stringify(['worker_add_theme', 'worker_claim', 'worker_heartbeat', 'worker_holds', 'worker_may_write', 'worker_publish', 'worker_publish_begin', 'worker_settle']),
+    'reelbook_worker: EXECUTE granted on the eight worker_* functions only', direct);
+  const anonExec = (await su.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public' and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback'))
+       and (has_function_privilege('anon', p.oid, 'EXECUTE') or has_function_privilege('service_role', p.oid, 'EXECUTE'))`)).rows.map(r => r.proname);
+  ok(anonExec.length === 0, 'anon and service_role execute none of the new functions (hosted default privileges revoked)', anonExec);
+  const tbl = (await su.query(`select c.relname, has_table_privilege('authenticated', c.oid, 'SELECT') a, has_table_privilege('anon', c.oid, 'SELECT') b, c.relrowsecurity rls
+     from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('worker_keys', 'request_claims', 'processing_ledger', 'feedback', 'worker_settings', 'worker_slugs')`)).rows;
+  ok(tbl.length === 6 && tbl.every(t => !t.a && !t.b && t.rls), 'the six new tables: RLS on, no select for anon or authenticated', tbl);
+  // B18 (1774): the effective rights of anon, authenticated and service_role (stubs: Supabase's default privileges)
+  const eff = (await su.query(`select c.relname, r.rolname, p.priv from pg_class c
+       cross join (values ('anon'), ('authenticated'), ('service_role')) r(rolname)
+       cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) p(priv)
+     where c.relnamespace = 'public'::regnamespace
+       and c.relname in ('worker_keys', 'request_claims', 'processing_ledger', 'feedback', 'worker_settings', 'worker_slugs')
+       and has_table_privilege(r.rolname, c.oid, p.priv)`)).rows;
+  ok(eff.length === 0, 'B18 (1774): anon, authenticated and service_role hold no right on the six new tables', eff);
+  const svc = await conn('authenticator');
+  const svcRead = await (async () => { await svc.query('begin'); await svc.query('set local role service_role');
+    try { await svc.query('select * from public.worker_keys'); return 'read'; } catch (e) { return e.code; } finally { await svc.query('rollback'); } })();
+  ok(svcRead === '42501', 'B18 (1774): service_role reading worker_keys: 42501', svcRead);
+  const sd = (await su.query(`select p.proname, p.prosecdef, p.proconfig from pg_proc p where p.pronamespace = 'public'::regnamespace
+     and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback'))`)).rows;
+  ok(sd.length === 37 && sd.every(f => f.prosecdef && (f.proconfig || []).includes('search_path=""')), 'all 37 new functions: security definer, search_path empty', sd.filter(f => !f.prosecdef || !(f.proconfig || []).includes('search_path=""')).map(f => f.proname).concat([sd.length]));
+  const mem = (await su.query(`select pg_has_role('authenticator', 'reelbook_worker', 'member') a, pg_has_role('reelbook_worker', 'anon', 'member') b,
+     (select rolcanlogin from pg_roles where rolname = 'reelbook_worker') l`)).rows[0];
+  ok(mem.a && mem.b && !mem.l, 'role: nologin, granted to authenticator, member of anon', mem);
+  await su.end(); await w.end(); await w2.end(); clients.length = 0;
+} catch (e) {
+  fails++; console.log('FAIL (exception) ' + (e.code || '') + ' ' + e.message + (e.where ? '\n  where: ' + e.where : '') + (e.position ? ' pos ' + e.position : ''));
+} finally {
+  for (const c of clients) { try { await c.end(); } catch {} }
+  await pg.stop();
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log(`\n${oks} ok, ${fails} failed`);
+  process.exitCode = fails ? 1 : 0;
+}

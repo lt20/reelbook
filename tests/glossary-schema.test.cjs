@@ -147,7 +147,9 @@ test('glossary_passes: idempotent and additive, every statement can run again an
   assert.ok(at('drop policy if exists "own glossary passes" on public.glossary_passes;') < at('create policy "own glossary passes"'));
   assert.equal([...flat.matchAll(/create table if not exists public\.glossary_passes/g)].length, 1);
   // nothing in sheets changes (the contract): no statement of the glossary's block names that table
-  assert.doesNotMatch(flat.slice(start), /public\.sheets\b/);
+  // (up to the next section, P10 slice 2, whose worker_publish writes sheets on the worker's behalf)
+  const p10 = flat.indexOf('alter table public.account_quotas add column if not exists max_videos_per_month');
+  assert.doesNotMatch(flat.slice(start, p10 > start ? p10 : undefined), /public\.sheets\b/);
 });
 
 test('glossary_passes: in the block of the glossary, after the words; no foreign key but the account; says what happens to current accounts', () => {

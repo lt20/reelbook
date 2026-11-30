@@ -22,7 +22,9 @@ const AUTHENTICATED = {
 };
 // No client role reaches these; their triggers and definer functions do (cli_login_limits: L42a, the cli-login function).
 // P8 R12: share_admissions (lock 2 writes it) and share_pending (pending_share_invite reads it, ack_share_invite deletes it).
-const NO_CLIENT = ['beta_settings', 'beta_waitlist', 'beta_daily', 'cli_login_limits', 'share_admissions', 'share_pending'];
+// P10 slice 2 (lot S1): the server's tables, reached only through the worker_* functions (and send_feedback for feedback).
+const NO_CLIENT = ['beta_settings', 'beta_waitlist', 'beta_daily', 'cli_login_limits', 'share_admissions', 'share_pending',
+  'worker_settings', 'worker_keys', 'request_claims', 'processing_ledger', 'feedback', 'worker_slugs'];
 // L42a: what the Edge Functions do with the service role (add-link: supabase/functions/add-link/core.ts).
 // P8 R11: share reads the share and the sender's rows, and writes the recipient's copy (supabase/functions/share/store.ts):
 // update marks the reserved session 'done' once its sheets are copied.
@@ -52,7 +54,8 @@ test('every table of the file is classified: a new one has to say who reaches it
 test('the tables no client reaches get no grant, and their revokes stay', () => {
   for (const table of NO_CLIENT) {
     assert.deepEqual(tableGrants.filter(g => g.table === table), [], table);
-    assert.ok(flat.includes(`revoke all on public.${table} from anon, authenticated;`), table);
+    assert.ok(flat.includes(`revoke all on public.${table} from anon, authenticated;`)
+      || flat.includes(`revoke all on public.${table} from anon, authenticated, service_role;`), table);
   }
   assert.ok(flat.includes('revoke all on sequence public.beta_waitlist_id_seq from anon, authenticated;'));
   assert.ok(!/ grant [^;]* on sequence /.test(flat), 'no sequence grant: only beta_waitlist has one');
