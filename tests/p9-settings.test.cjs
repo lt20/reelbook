@@ -34,7 +34,7 @@ test('P9 S: the root is an account card, one group (computer, shortcut, install)
   assert.match(settingsHtml, /<a class="s-acard" id="s-acard" href="#settings\/account">/);
   const rows = [...settingsHtml.matchAll(/<(?:a|div) class="rb-row[^"]*" id="(s-pc-row|s-sc-row|s-app)"[^>]*>[\s\S]*?<span class="rb-t">([^<]+)/g)].map(m => [m[1], m[2]]);
   assert.deepEqual(rows, [['s-pc-row', 'Set up your computer'], ['s-sc-row', 'iPhone shortcut'], ['s-app', 'Install the app']]);
-  assert.match(settingsHtml, /id="s-pc-row" href="#settings\/computer">[\s\S]*?Set up your computer<small>Turns your videos into sheets<\/small>/);
+  assert.match(settingsHtml, /id="s-pc-row" href="#settings\/computer">[\s\S]*?Set up your computer<small id="s-pc-sub">Turns your videos into sheets<\/small>/);
   assert.match(settingsHtml, /id="s-sc-row" href="#settings\/shortcut" hidden>/);
   assert.doesNotMatch(settingsHtml.match(/<div class="rb-row s-app"[\s\S]*?<\/div>/)[0], /rb-chev/, 'Install the app has no chevron');
   assert.doesNotMatch(settingsHtml, /nblist|<h2>Notebooks<\/h2>|data-rm=/);

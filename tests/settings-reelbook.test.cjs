@@ -41,7 +41,7 @@ test('Settings › Reelbook — the rows, in order, at the bottom of Settings (R
   assert.ok(section, 'a Reelbook section in Settings');
   assert.ok(settings.lastIndexOf('<section') === settings.indexOf('<section class="panel" id="s-reelbook"'), 'the last section of Settings');
   const rows = [...section[0].matchAll(/<(a|button) class="rb-row" id="([\w-]+)"[^>]*>[\s\S]*?<span class="rb-t">([^<]+)<small[^>]*>([^<]*)</g)].map(m => [m[2], m[3], m[4]]);
-  assert.deepEqual(rows, [['s-contact', 'Contact us', MAIL], ['s-idea', 'Ask for a feature', 'Tell us what’s missing'], ['s-report', 'Report a problem', 'By email or as a GitHub issue'],
+  assert.deepEqual(rows, [['s-contact', 'Contact us', MAIL], ['s-idea', 'Ask for a feature', 'Tell us what’s missing'], ['s-feedback', 'Send feedback', 'A few words, a screenshot if it helps'], ['s-report', 'Report a problem', 'By email or as a GitHub issue'],
     ['s-news', 'What’s new', 'Latest changes to the app'], ['s-share', 'Share Reelbook', 'Sends a link to Reelbook, not your notebooks'], ['s-star', 'Star on GitHub', 'Reelbook is open source']]);
   for (const id of ['s-news', 's-star']) assert.match(section[0], new RegExp(`id="${id}"[^>]*target="_blank" rel="noopener"`), `${id} opens a new tab`);
   assert.match(section[0], /<button class="rb-row" id="s-report" type="button" aria-haspopup="dialog">/, 'Report a problem is a button that opens a sheet');

@@ -456,6 +456,13 @@ dialog.otw-dlg .otw-mode{margin-top:var(--s-2)}
 .otw-row .fx-rm{width:100%;min-height:50px;border-color:transparent}
 .fx-r{font-weight:600}
 .fx-sub{margin:0 0 var(--s-2);color:var(--muted)}
+.rd-oss{margin:var(--s-2) 0 var(--s-3);font-size:var(--fs-meta);color:var(--muted)}
+.rd-oss a{color:var(--accent);font-weight:600;white-space:nowrap}
+.fb-dlg form{display:flex;flex-direction:column;gap:var(--s-2);margin-top:var(--s-3)}
+.fb-dlg label{font-weight:600;font-size:var(--fs-sm)}
+.fb-dlg input[type=file]{border:0;padding:0;background:none}
+.fb-done{margin:0;font-weight:600}
+.fb-done[hidden],.fb-dlg [hidden]{display:none}
 .toast .said{margin:0;min-height:44px;display:flex;align-items:center;border-radius:var(--r-pill);padding:10px 20px;background:var(--ink);color:var(--paper);font:600 var(--fs-base) var(--body);box-shadow:0 4px 14px rgba(0,0,0,.25);white-space:nowrap}
 .toast .said[hidden]{display:none}
 /* ---- P9 Q: a video on the way has the shape of a sheet card (P9-refonte.md decision 6; board p9-planche.html
@@ -2029,10 +2036,10 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     <h2>How it works</h2>
     <ol>
       <li><strong>On your phone</strong> A video is worth keeping: tap « + Add a video » and paste the link. From a notebook page, the notebook is noted. It shows under On the way.</li>
-      <li><strong>Every few days, on your computer</strong> Chrome open with the Claude in Chrome extension, then in Claude Code: <code>/reelbook</code>. Any folder works once the skill is installed. On a Mac, <code>tools/nightly.sh install</code> runs it every night instead.</li>
-      <li><strong>While it runs</strong> Keep the computer unlocked and the video tab in front: the video does not load in the background.</li>
+      <li id="howto-2"><strong>Every few days, on your computer</strong> Chrome open with the Claude in Chrome extension, then in Claude Code: <code>/reelbook</code>. Any folder works once the skill is installed. On a Mac, <code>tools/nightly.sh install</code> runs it every night instead.</li>
+      <li id="howto-3"><strong>While it runs</strong> Keep the computer unlocked and the video tab in front: the video does not load in the background.</li>
     </ol>
-    <p class="tip"><a href="#welcome">Setup guide for a new computer</a> · <a id="howto-repo" href="#" target="_blank" rel="noopener">the Reelbook repository</a>. Notes are taken inside each sheet and session.</p>
+    <p class="tip" id="howto-tip"><a href="#welcome">Setup guide for a new computer</a> · <a id="howto-repo" href="#" target="_blank" rel="noopener">the Reelbook repository</a>. Notes are taken inside each sheet and session.</p>
   </section>
   <footer>Sheets are built from videos for personal use. Every sheet credits its author.</footer>
 </div>
@@ -2049,7 +2056,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   <div class="actions endrow"><button class="btn ghost" type="button" id="w-done" data-k="w.done">Open my notebooks</button></div>
   <details class="guide"><summary data-k="w.gh">How it works</summary>
     <div class="g"><h3 data-k="w.g1h">On your phone, send</h3><p data-k="w.g1p">A technique catches your eye in your feed: Share, Reelbook. The video waits in the queue. That’s all the phone does.</p></div>
-    <div class="g"><h3 data-k="w.g2h">On your computer, run</h3><p data-k="w.g2p">Type <code>/reelbook</code> in Claude Code whenever you like. Keep Chrome open in the foreground, signed in to Instagram, TikTok or Facebook if your videos come from there (YouTube needs nothing). Claude watches each video and writes the sheet: photos, why, key points, the steps in order. On a Mac it can also run every night: <code>tools/nightly.sh install</code>.</p></div>
+    <div class="g"><h3 id="w-g2h" data-k="w.g2h">On your computer, run</h3><p id="w-g2p" data-k="w.g2p">Type <code>/reelbook</code> in Claude Code whenever you like. Keep Chrome open in the foreground, signed in to Instagram, TikTok or Facebook if your videos come from there (YouTube needs nothing). Claude watches each video and writes the sheet: photos, why, key points, the steps in order. On a Mac it can also run every night: <code>tools/nightly.sh install</code>.</p></div>
     <div class="g"><h3 data-k="w.g3h">When you train, open the sheet</h3><p data-k="w.g3p">Move a sheet to another group, add your notes, build a session from several notebooks. On the mat, open the sheet: the move first, in pictures. Tap <b>Log</b>.</p></div>
   </details>
 </div>
@@ -2066,7 +2073,8 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     <div id="s-usage" hidden>
       <p class="s-glab">Usage</p>
       <div class="s-grp"><div class="rb-rows" id="s-usage-rows"></div></div>
-      <p class="s-foot">Links start again at midnight UTC.</p>
+      <p class="s-foot" id="s-usage-day">Links start again at midnight UTC.</p>
+      <p class="s-foot" id="s-usage-month" hidden></p>
     </div>
     <div class="s-grp"><div class="rb-rows">
       <button class="rb-row s-blue" type="button" id="s-reset"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg></span><span class="rb-t">Change backend<small id="s-reset-sub" hidden>Use your own Supabase project</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></button>
@@ -2075,7 +2083,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     <p class="s-foot">Signing out here does not sign out your computer.</p>
   </div>
   <div class="s-page" id="s-computer" data-sub="computer" hidden>
-    <p class="s-lede">Claude makes your sheets on your own computer. Set it up once; after that you only type one command.</p>
+    <p class="s-lede" id="s-pc-lede">Claude makes your sheets on your own computer. Set it up once; after that you only type one command.</p>
     <ol class="s-steps">
       <li><span class="k" aria-hidden="true">1</span><div><div class="s1">Get the tools</div><div class="s2"><a href="https://claude.com/claude-code" target="_blank" rel="noopener">Claude Code</a>, and Chrome with the Claude in Chrome extension. Sign in to Instagram, TikTok or Facebook in Chrome if your videos come from there.</div></div></li>
       <li><span class="k" aria-hidden="true">2</span><div><div class="s1">Paste one line in a terminal</div><div class="s2">It installs the code, the Python tools and the skill.</div><div class="x" id="s-install"></div></div></li>
@@ -2126,7 +2134,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     <p class="hint s-foot" id="s-sessions" hidden>Re-run <code>supabase/schema.sql</code> to enable sessions.</p>
     <p class="hint s-foot" id="s-v1" hidden></p>
     <div class="s-grp"><div class="rb-rows">
-      <a class="rb-row" id="s-pc-row" href="#settings/computer"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span><span class="rb-t">Set up your computer<small>Turns your videos into sheets</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
+      <a class="rb-row" id="s-pc-row" href="#settings/computer"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span><span class="rb-t">Set up your computer<small id="s-pc-sub">Turns your videos into sheets</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
       <!-- L28: the iPhone shortcut's key (capture_tokens, Edge Function add-link); hidden on a backend without that table -->
       <a class="rb-row" id="s-sc-row" href="#settings/shortcut" hidden><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3.5" y="3.5" width="11" height="11" rx="3"/><path d="M9.5 9.5h8a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3h-5a3 3 0 0 1-3-3z"/></svg></span><span class="rb-t">iPhone shortcut<small id="s-sc-sub"></small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
       <!-- P8 R4: « Install the app » (the home card waits for a first sheet opened); filled by paintAppInstall. P9: a row
@@ -2142,6 +2150,8 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     <div class="rb-rows">
     <a class="rb-row" id="s-contact" href="mailto:contact@reelbook.si?subject=Reelbook"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="5.5" width="18" height="13" rx="2"/><path d="M3.5 7l8.5 6 8.5-6"/></svg></span><span class="rb-t">Contact us<small id="s-contact-at">contact@reelbook.si</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
     <a class="rb-row" id="s-idea" href="mailto:contact@reelbook.si"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.7.5 1.1 1.3 1.1 2.2h5c0-.9.4-1.7 1.1-2.2A6 6 0 0 0 12 3z"/></svg></span><span class="rb-t">Ask for a feature<small>Tell us what’s missing</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
+    <!-- P10 S4 (goal 7): « Send feedback », a text and a screenshot kept by send_feedback(); hosted backend with the function only -->
+    <button class="rb-row" id="s-feedback" type="button" aria-haspopup="dialog" hidden><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 5.5h16a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H9l-4.5 3.5V16.5H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/><path d="M7.5 9.5h9M7.5 13h6"/></svg></span><span class="rb-t">Send feedback<small>A few words, a screenshot if it helps</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></button>
     <button class="rb-row" id="s-report" type="button" aria-haspopup="dialog"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5.5 21V4M5.5 4h11l-2 4 2 4h-11"/></svg></span><span class="rb-t">Report a problem<small id="s-report-sub">By email or as a GitHub issue</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></button>
     <a class="rb-row" id="s-news" href="https://github.com/lt20/reelbook" target="_blank" rel="noopener"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M18 6l-2.5 2.5M8.5 15.5 6 18"/></svg></span><span class="rb-t">What’s new<small>Latest changes to the app</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
     <button class="rb-row" id="s-share" type="button"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3.5v11M8 7.5l4-4 4 4"/><path d="M6 11v7.5A1.5 1.5 0 0 0 7.5 20h9a1.5 1.5 0 0 0 1.5-1.5V11"/></svg></span><span class="rb-t">Share Reelbook<small>Sends a link to Reelbook, not your notebooks</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></button>
@@ -2227,6 +2237,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     <p class="err" id="f-err" role="alert" hidden></p>
     <label class="nbchip">Notebook: <select id="f-nb"></select></label>
     <p class="hint" id="f-hint">We’ll turn it into a sheet. You’ll find it under On the way.</p>
+    <p class="hint" id="f-month" hidden></p>
     <div class="actions"><button class="btn" type="submit" id="f-submit">Add</button></div>
   </form>
 </dialog>
@@ -2276,6 +2287,21 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   </div>
   <div class="actions"><button class="btn ghost" type="button" id="prob-close">Cancel</button></div>
 </dialog>
+<!-- P10 S4 (goal 7): « Send feedback », the sheet of « Report a problem »: a text, an optional screenshot, Send -->
+<dialog class="dlg act prob-dlg fb-dlg" id="fb-dlg" aria-labelledby="fb-h">
+  <h2 id="fb-h">Send feedback</h2>
+  <form id="fb-form" novalidate>
+    <label for="fb-body">What would you like us to know?</label>
+    <textarea id="fb-body" rows="5" maxlength="4000" placeholder="An idea, something that got in your way…"></textarea>
+    <label class="fb-shot" for="fb-file">Screenshot (optional)</label>
+    <input id="fb-file" type="file" accept="image/png,image/jpeg,image/webp">
+    <p class="hint" id="fb-shot-info" hidden></p>
+    <p class="hint">Sent from your account, with the app's version, your kind of device and its screen size.</p>
+    <p class="err" id="fb-err" role="alert" hidden></p>
+    <p class="fb-done" id="fb-done" role="status" hidden></p>
+    <div class="actions"><button class="btn" type="submit" id="fb-send">Send</button><button class="btn ghost" type="button" id="fb-close">Cancel</button></div>
+  </form>
+</dialog>
 <!-- L3: full-screen viewer of a sheet's step photos -->
 <dialog class="ph-dlg" id="ph-dlg" aria-label="Photos">
   <button type="button" class="ph-x" id="ph-close" aria-label="Close the photos">✕</button>
@@ -2286,7 +2312,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
 <script src="config.js?v=14"></script>
 <script src="sessions.js?v=19"></script>
 <script src="sheet.js?v=10"></script>
-<script src="landing.js?v=15"></script>
+<script src="landing.js?v=16"></script>
 <script>
 (() => {
   'use strict';
@@ -3772,6 +3798,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     $('home').setAttribute('style', t ? `--t:${colorOf(t)}` : ''); // L20: its colour on the band over the title
     // L13: « How it works » leaves the home page once the account has 5 sheets (the guide stays in Settings)
     $('portal').hidden = !!t; $('groups').hidden = !t; $('howto').hidden = !!t || loading || sheets.length >= 5; if (t) $('picker').hidden = true;
+    if (!$('howto').hidden) paintHowto(); // P10 S4
     renderBand(); renderFirstSteps(); // P8 R1: « On the way » and the first steps, home page only
     paintLearned(t, one); // P8 R14: before the count, which renderGroups computes from the same sheets
     if (t) $('count').textContent = renderGroups(t, one);
@@ -3823,12 +3850,20 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     const cur = nbPicked ? v : currentTheme && themeById.has(currentTheme) ? currentTheme : '';
     sel.innerHTML = '<option value="">Auto</option>' + themes.map(t => `<option value="${esc(t.id)}"${t.id === cur ? ' selected' : ''}>${esc(t.title)}</option>`).join('');
     sel.value = cur;
+    paintAddMonth();
+  };
+  // P10 S4 (goal 5): a served account sees its month's count when it adds a link.
+  const paintAddMonth = () => {
+    const m = monthOf(), el = $('f-month'), day = resetDay();
+    el.hidden = !m;
+    el.textContent = !m ? '' : m.limit === 0 ? "Reelbook's server makes no videos for your account at the moment: new links wait for your computer."
+      : monthFull() ? `Videos this month: ${m.used} of ${m.limit}. New links wait until ${day || 'next month'}.` : `Videos this month: ${m.used} of ${m.limit}.`;
   };
   $('f-nb').addEventListener('change', () => { nbPicked = true; });
   const openForm = v => {
     sheetForm.hidden = !v; btn.setAttribute('aria-expanded', String(v));
     if (!v) { nbPicked = false; closeSheet(addDlg); return; }
-    paintHint();
+    paintHint(); if (backend && backend.mode === 'hosted') readProcessing(); // P10 S4: the count as it is now, whatever was answered before (Codex pass 1)
     if (!addDlg.open) openSheet(addDlg);
     $('f-url').focus();
     if (!$('f-url').value.trim()) prefill();
@@ -3980,7 +4015,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const fixWords = n => `${n} ${n === 1 ? 'fix' : 'fixes'}`;
   // P8 R3: requests.reason (supabase/schema.sql, the same list as its check and as tools/rb.py REASONS), who can act on
   // a video that failed. A backend without the column, or a row without the key, or a value not in the list: « other ».
-  const REASONS = ['signin_required', 'quota', 'needs_computer', 'private', 'removed', 'restricted', 'not_video', 'fetch_blocked', 'processing_failed', 'daily_cap', 'other'];
+  const REASONS = ['signin_required', 'quota', 'needs_computer', 'private', 'removed', 'restricted', 'not_video', 'fetch_blocked', 'processing_failed', 'daily_cap', 'other', 'too_long'];
   const UNREADABLE = new Set(['private', 'removed', 'restricted', 'not_video']), RETRYING = new Set(['fetch_blocked', 'processing_failed', 'daily_cap']);
   const reasonOf = d => REASONS.includes(d && d.reason) ? d.reason : 'other';
   // P10 A: who turns the videos into sheets, per account (it was one constant, « computer », until slice 1 of
@@ -3993,10 +4028,84 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   // account, and it is on its computer again). A getUser() read is newer than the session it was made with; a session
   // that arrives after it is newer than the read, and ends it (otwSession).
   let hostedRead = null, otwPainted = 'computer'; // {uid, at, token} of the last getUser(); the mode the queue was last drawn in
-  const otwMode = () => {
-    if (!user || !backend || backend.mode !== 'hosted') return 'computer';
+  // P10 S4 (slice 2): the server says it, my_processing() → {served, used, limit, resets_at}, read on the hosted backend
+  // at start and after each auth event (readProcessing). Its answer is the only source once the backend has the
+  // function: user_metadata can be written by the user. Before the first answer, the last one kept on this device
+  // (rb.proc.<uid>) stands in; a backend without the function (PostgREST 404 / PGRST202) keeps the flag of slice 1.
+  // authGen (debt A): bumped by every auth event; an answer to a read started before the last event is dropped.
+  let proc = null, authGen = 0; // {uid, served, used, limit, resets} or {uid, missing: true}
+  const procKey = uid => `rb.proc.${uid}`;
+  const procOf = () => {
+    if (!user || !backend || backend.mode !== 'hosted') return null;
+    if (proc && proc.uid === user.id) return proc;
+    try { const k = JSON.parse(ls.get(procKey(user.id)) || 'null'); if (k && k.uid === user.id && (k.missing === true || typeof k.served === 'boolean')) return (proc = k); } catch {}
+    return null;
+  };
+  // Slice 1's flag (reelbook_hosted_at): read only once the backend is known to have no my_processing() (it answered
+  // 404 / PGRST202, or this client cannot call a function). Not known yet, or a read that failed (offline, a passing
+  // error): not served (Codex pass 1 of #160: a new device must not announce the server on a stale flag).
+  const flagMode = () => {
     const meta = user.user_metadata, read = hostedRead && hostedRead.uid === user.id ? hostedRead : null;
     return (read ? read.at : meta && meta.reelbook_hosted_at) ? 'hosted' : 'computer';
+  };
+  const otwMode = () => {
+    if (!user || !backend || backend.mode !== 'hosted') return 'computer';
+    const p = procOf(); if (p) return p.missing ? flagMode() : p.served ? 'hosted' : 'computer';
+    return sb && typeof sb.rpc !== 'function' ? flagMode() : 'computer';
+  };
+  // Slice 2 (S4): the server said through my_processing() that it serves this account. What slice 2 adds (the count,
+  // #welcome's optional computer, the 25 s reads, a link kept for the computer, Send feedback…) follows this, never
+  // slice 1's flag alone: a backend without the function keeps slice 1 as it was (Codex pass 1 of #160).
+  const served = () => { const p = otwMode() === 'hosted' && procOf(); return !!p && !p.missing && p.served === true; };
+  // The month's count of a served account: {used, limit, resets, waiting} or null (not served, no limit known). A
+  // limit of 0 is a limit (the schema allows it): every new link waits.
+  const monthOf = () => { const p = served() && procOf(); return p && typeof p.limit === 'number' ? p : null; };
+  const monthFull = () => { const m = monthOf(); return !!m && m.used >= m.limit; };
+  const noServerVideos = () => { const m = monthOf(); return !!m && m.limit === 0; };
+  // The server makes this account's videos: served, with a limit that is not 0 (Codex pass 2 of #160: a limit of 0
+  // promises nothing, #welcome and « How it works » say the computer makes them).
+  const serverMakes = () => served() && !noServerVideos();
+  // What the server says it knows how to do (lot S1c's `caps`); none on a backend before it.
+  const hasCap = c => { const p = served() && procOf(); return !!p && Array.isArray(p.caps) && p.caps.includes(c); };
+  // Decision A needs the server to leave a too-long video handed over to the computer (lot S1c): before it, the worker
+  // could take it again (Codex pass 2 of #160).
+  const longHandover = () => hasCap('too_long_handover');
+  // « 1 December »: the day the count starts again (resets_at is the first of a month at 00:00 UTC); '' when unknown.
+  const resetDay = () => { const m = monthOf(); if (!m || !m.resets) return ''; const d = new Date(m.resets); if (isNaN(d)) return ''; try { return d.toLocaleDateString('en-GB', {day: 'numeric', month: 'long', timeZone: 'UTC'}); } catch { return ''; } };
+  // Decisions 18 and 19: the same sentence and link under « Too long » and « Waits until … » (decision E: the link goes
+  // to the README's « Run Reelbook yourself »).
+  const OSS_LINE = "Reelbook is open source. Run it yourself, on your own computer with your own Claude subscription, and these limits don't apply.";
+  const ossHtml = () => `<p class="rd-oss">${esc(OSS_LINE)} <a href="${esc(String(CFG.repo || 'https://github.com/lt20/reelbook').replace(/\/+$/, '') + '#run-reelbook-yourself')}" target="_blank" rel="noopener">Learn how</a></p>`;
+  // A limit of 0: the server makes nothing for this account (texts of this lot, not in the coordinator's table)
+  const ZERO_ROW = "Reelbook's server can't take it for now.";
+  const ZERO_WHY = "Reelbook's server makes no videos for your account at the moment. Your computer can make it, if you set one up. For the server to make it, ask whoever runs this backend.";
+  // The function called is missing only when the answer says so and names it: PostgREST's PGRST202, or a 404 whose
+  // message names it. A 42883 (a function one of its dependencies calls is missing) or a bare 404 is an error of a
+  // function that is there (Codex pass 2 of #160).
+  const fnMissing = (r, name) => {
+    const e = r && r.error; if (!e || !name) return false;
+    const says = new RegExp(`(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)`).test(`${e.message || ''} ${e.details || ''} ${e.hint || ''}`);
+    return says && (e.code === 'PGRST202' || r.status === 404);
+  };
+  let procBusy = 0;
+  const readProcessing = async () => {
+    const c = sb, uid = user && user.id, gen = authGen;
+    if (!c || !uid || !backend || backend.mode !== 'hosted' || typeof c.rpc !== 'function') return;
+    const was = JSON.stringify(procOf()), mine = ++procBusy;
+    let r; try { r = await c.rpc('my_processing'); } catch { return; }
+    if (gen !== authGen || mine !== procBusy || c !== sb || !user || user.id !== uid) return; // a newer auth event or read
+    const q = r && !r.error && r.data;
+    if (fnMissing(r, 'my_processing')) { proc = {uid, missing: true}; ls.set(procKey(uid), JSON.stringify(proc)); }
+    else if (q && typeof q === 'object' && typeof q.served === 'boolean') {
+      // a limit not given (null, not a number) is not known; 0 is a limit. waiting (lot S1c): why the server takes
+      // nothing now ('paused', 'month_cap', 'day_cap'); absent on a backend before it: nothing said.
+      const lim = q.limit == null || q.limit === '' || !isFinite(Number(q.limit)) ? null : Math.max(0, Math.floor(Number(q.limit)));
+      proc = {uid, served: q.served, used: Math.max(0, Number(q.used) || 0), limit: lim, resets: String(q.resets_at || ''),
+        waiting: ['paused', 'month_cap', 'day_cap'].includes(q.waiting) ? q.waiting : null,
+        caps: Array.isArray(q.caps) ? q.caps.filter(c => typeof c === 'string').slice(0, 20) : []}; // lot S1c: what the server knows how to do
+      ls.set(procKey(uid), JSON.stringify(proc));
+    } else return; // offline or another error: what is known stays
+    if (JSON.stringify(procOf()) !== was) procPaint();
   };
   // Every auth event ends the getUser() read: a refreshed token, a saved user, a sign-in, a sign-out, another account.
   // One exception, the session the read was made with, given again: supabase-js says SIGNED_IN with its stored copy
@@ -4011,13 +4120,44 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   // every other failure is « Needs you » (error). With the computer, a retry reason is in the queue again (rb.py puts it
   // back as queued: « Not started » is its status, never its reason); one still in error (an rb.py older than R3 kept
   // the reason of a retry it failed) is never picked again by `rb.py queue`, so it needs you: the « other » fix.
-  const qst = d => d.status === 'error' && otwMode() === 'hosted' && RETRYING.has(reasonOf(d)) ? 'retry' : d.status;
+  // P10 S4: the server puts a link it tries again back in the queue with its reason (worker_settle 'retry'): with
+  // hosted processing that queued row is « We're retrying » too (Codex pass 3 of #158, 2502).
+  // Codex pass 1 of #160: a fix (« Redo: ») is retried as a video is; a link that waits for the computer (YouTube, or
+  // handed to it) is never « We're retrying »: the server will not take it again, whatever reason it kept.
+  const qst = d => {
+    if (otwMode() !== 'hosted' || !RETRYING.has(reasonOf(d))) return d.status;
+    if (d.status === 'error') return 'retry';
+    return d.status === 'queued' && 'reason' in d && served() && !computerOnly(d) ? 'retry' : d.status;
+  };
   const needsYou = d => qst(d) === 'error';
   // A YouTube link with hosted processing: the server never takes it (server/worker.py COMPUTER_ONLY: YouTube refuses
   // the server's address, decision 15 of P10-hosted.md). It stays « Not started » until the computer makes it; the
   // row says so (Notion card of 30 Nov 2026). Its status is queued as any other: nothing is written for it.
-  const computerOnly = d => !!d && d.status === 'queued' && !isFix(d) && otwMode() === 'hosted' && videoOf(d.url).tag === 'YT';
-  const COMPUTER_ONLY_LINE = 'YouTube videos need your computer.';
+  // P10 S4: a link put back with « Do it on my computer » keeps its reason needs_computer (retryRow): the server never
+  // takes it again (p10_to_computer in supabase/schema.sql), so it waits for the computer as a YouTube link does.
+  // Decision A of the coordinator (30 Nov 2026): a too_long link handed to the computer keeps its reason too_long the
+  // same way (the server side, never taking it again, is lot S1c). A fix (« Redo: ») handed over is the computer's too
+  // (Codex pass 1 of #160). A served account only: on a backend without slice 2, the reason was cleared as before.
+  const HANDED = new Set(['needs_computer', 'too_long']);
+  const toComputer = d => !!d && d.status === 'queued' && served() && 'reason' in d && HANDED.has(d.reason);
+  // Slice 1's mode (the flag alone) keeps its rule: a fix (« Redo: ») of a YouTube video is not the computer's only
+  // (Codex pass 2 of #160, remark).
+  const computerOnly = d => !!d && d.status === 'queued' && otwMode() === 'hosted' && ((videoOf(d.url).tag === 'YT' && (served() || !isFix(d))) || toComputer(d));
+  const COMPUTER_ONLY_LINE = 'YouTube videos need your computer.', TO_COMPUTER_LINE = 'This one waits for your computer.';
+  const computerLine = d => toComputer(d) && videoOf(d.url).tag !== 'YT' ? TO_COMPUTER_LINE : COMPUTER_ONLY_LINE;
+  // P10 S4 (decision 19): a served account at its monthly count: a link not started waits for the 1st (a fix too may
+  // be counted, but its first Redo is free and the app cannot tell which: it is left as it is).
+  // A retry still in the queue (« We'll try again ») is counted too when the server takes it again: the month full, it
+  // keeps its state and says what holds it and until when (Codex pass 3 of #160).
+  const waitsMonth = d => !!d && d.status === 'queued' && !isFix(d) && !computerOnly(d) && (qst(d) === 'queued' || qst(d) === 'retry') && monthFull();
+  // never a dangling « until » when the date is not known
+  const WAITS_LINE = () => { const day = resetDay(); return noServerVideos() ? ZERO_ROW : day ? `Monthly limit reached · waits until ${day}` : 'Monthly limit reached'; };
+  // Decision B: my_processing() says why the server takes nothing now (lot S1c's `waiting`): a link not started says it,
+  // one text for the three reasons. Without the field: nothing, as before.
+  const BUSY_LINE = "Reelbook's server is busy right now. Your video waits and will be made as soon as it can.";
+  const busyWaits = d => { const p = served() && procOf(); return !!p && !!p.waiting && !!d && d.status === 'queued' && qst(d) === 'queued' && !computerOnly(d) && !waitsMonth(d); };
+  // What a row not in error says on its line, the same in « On the way » and on a notebook's card menu (Codex pass 1).
+  const waitLine = d => waitsMonth(d) ? WAITS_LINE() : qst(d) === 'retry' ? reasonLine(d) : computerOnly(d) ? computerLine(d) : busyWaits(d) ? BUSY_LINE : '';
   const COMPUTER_STEPS = ['Set up your computer once: Settings, then Set up your computer.', 'Leave it on: it picks up your videos on its next run.'];
   // P8 R2: what a row calls a video, never its raw address: « @handle » when the address carries one (TikTok,
   // YouTube: /@name/…), else the kind of video of its platform. tag: the platform on its tile (IG, TT, YT, FB).
@@ -4056,17 +4196,19 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     const r = reasonOf(d), P = platformOfUrl(d.url)[0];
     if (qst(d) === 'retry') return r === 'fetch_blocked' ? `${P} didn't let us in this time. We'll try again: nothing to do on your side.` : "We'll try again: nothing to do on your side.";
     if (UNREADABLE.has(r)) return UNREAD_WORDS[r](d) + '.';
-    if (r === 'signin_required') return `${P} asked your computer to sign in again.`;
+    if (r === 'signin_required') return served() ? `Sign in to ${P} again on your computer.` : `${P} asked your computer to sign in again.`;
+    if (r === 'too_long') return `Over ${TOO_LONG_MIN} minutes: too long during the beta.`;
     if (r === 'quota') return 'Your account reached its limit on this backend.';
     if (r === 'needs_computer') return 'This one needs your computer.';
     return errText(d);
   };
+  const TOO_LONG_MIN = 3; // decision 12 of P10-hosted.md: the server's limit per video (not read from the backend)
   // A row: its tile, its name, « <Notebook> · added … », its state. A tap opens its detail (P8 R2); a failed one
   // opens its fix, or its reason (P8 R3). A failure says what happened on one more line.
   const queueRow = d => {
     const v = videoOf(d.url), s = qst(d), pill = stPill(s);
     const id = esc(d.id), err = rowErr.get(String(d.id)), fix = isFix(d), where = fix ? esc(fixText(d)) : whereLine(d);
-    const why = s === 'error' || s === 'retry' ? reasonLine(d) : computerOnly(d) ? COMPUTER_ONLY_LINE : '';
+    const why = s === 'error' ? reasonLine(d) : waitLine(d);
     const w = where ? `<small${fix ? ' class="fixnote"' : ''}>${where}</small>` : '';
     const e = err ? `<small class="qerr" role="alert">${esc(err)}</small>` : '';
     return `<button type="button" class="q qrow" data-row="${id}" aria-haspopup="dialog">${tile(d)}<span class="t"><span class="t1">${esc(fix ? `Fix requested · ${fixTitle(d)}` : v.name)}</span>${w}${why ? `<small class="why">${esc(why)}</small>` : ''}${e}</span><span class="side">${pill}</span></button>`;
@@ -4094,6 +4236,9 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const OTW_SECTIONS = [['error', 'Needs you'], ['retry', "We're retrying"], ['processing', 'Being made'], ['queued', 'Not started']];
   // The one line that names who turns the videos into sheets, picked by the account's mode (otwMode, P10 A).
   const OTW_MODE_LINE = {computer: 'Your computer picks these up on its next run.', hosted: 'Reelbook is preparing these.'};
+  // The line under the list: a served account with a limit of 0 gets the computer's (the server makes nothing: Codex
+  // pass 3 of #160); slice 1's flag alone keeps its line.
+  const otwLineMode = () => otwMode() === 'hosted' && served() && !serverMakes() ? 'computer' : otwMode();
   const readyNow = () => {
     const seen = new Set(seenKeys()), out = [], keys = new Set();
     for (const d of readyRows) {
@@ -4111,6 +4256,9 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       <div class="side">${stPill('done')}</div></div>`;
   };
   const secHead = (label, n, needs) => `<h3 class="otw-sec${needs ? ' needs' : ''}">${label} <span class="n">${n}</span></h3>`;
+  // What the list shows depends on, as last drawn: a 25 s read that finds the same draws nothing (Codex pass 2).
+  let queueSig = '';
+  const queueSigNow = () => { try { return JSON.stringify([queueRows, readyRows, lastRun, queueFailed, otwMode(), procOf()]); } catch { return ''; } };
   const renderQueue = () => {
     const rows = queueRows, ready = readyNow();
     queueCount = rows.length;
@@ -4121,7 +4269,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     }).join('') + (fixes.length ? secHead('Fixes requested', fixes.length) + fixes.map(queueRow).join('') : '') + (ready.length ? secHead('Ready', ready.length) + ready.map(readyRow).join('') : '')
       + (rows.length || ready.length ? '' : '<p class="otw-none">Nothing on the way. Tap + to add a video.</p>');
     otwPainted = otwMode();
-    $('otw-mode').textContent = OTW_MODE_LINE[otwPainted];
+    $('otw-mode').textContent = OTW_MODE_LINE[otwLineMode()];
     paintRow(); renderGhosts(); renderBand(); renderFirstSteps();
     const fx = new Set(rows.filter(isFix).map(d => String(d.slug || ''))), fxSig = [...fx].sort().join('|');
     // R20: the sheet cards shown (a notebook's, the home page's New and To try, a search) say « Fix requested » while
@@ -4129,7 +4277,50 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     if (fxSig !== [...fixSlugs].sort().join('|')) { fixSlugs = fx; if (!$('home').hidden) renderHome(); }
     if (!currentTheme && chipsNow() !== chipSig) renderPortal(); // a home notebook card's « 1 on the way »
     if (!$('welcome').hidden) paintWelcome(); // L43: a processed request means a computer is linked
+    queueSig = queueSigNow();
+    otwPoll();
   };
+  // The control in focus in the list or in a row's detail, found again after a redraw by its data attribute (a
+  // keyboard or VoiceOver user keeps their place: Codex pass 2 of #160).
+  const focusKey = () => {
+    const a = document.activeElement; if (!a || !a.dataset) return null;
+    for (const box of ['queue', 'otw-row', 'otw-ghosts']) { // a notebook's ghost cards too (Codex pass 3 of #160)
+      const el = $(box); if (!el || typeof el.contains !== 'function' || !el.contains(a)) continue;
+      const q = v => String(v).replace(/["\\]/g, '\\$&'), k = Object.keys(a.dataset)[0];
+      if (!k) { const href = typeof a.getAttribute === 'function' && a.getAttribute('href'); return href ? {box, sel: `a[href="${q(href)}"]`} : null; } // Open the video
+      const attr = 'data-' + k.replace(/[A-Z]/g, c => '-' + c.toLowerCase()), v = a.dataset[k];
+      return {box, sel: v ? `[${attr}="${q(v)}"]` : `[${attr}]`};
+    }
+    return null;
+  };
+  const focusBack = k => {
+    if (!k) return; const el = $(k.box), to = el && typeof el.querySelector === 'function' && el.querySelector(k.sel);
+    if (to && to !== document.activeElement && typeof to.focus === 'function') to.focus({preventScroll: true});
+  };
+  const renderQueueKeep = () => { const k = focusKey(); renderQueue(); focusBack(k); };
+  // P10 S4 (goal 2): with hosted processing, while a link is not started or being made and the page is visible, the
+  // list is read again every 25 s (home and notebook pages, where it shows). One timer at most; each read decides the
+  // next one, and nothing is read once one of these is no longer true.
+  // Every third read reads my_processing() too, so `waiting` (the server paused…) follows while nothing leaves the
+  // list (Codex pass 2 of #160). A read that finds what is shown redraws nothing: the control in focus stays.
+  let pollTimer = null, pollN = 0;
+  const POLL_MS = 25000;
+  // The list shows on the home page (its band) and on a notebook's page (its ghost cards); not on #search, nor on a
+  // notebook's group, which reuse #home without it (Codex pass 3 of #160). A sheet awaited (needCatalogue: a link left
+  // the list, its sheet not read yet) keeps the reads going, each one reading the catalogue again until it is there.
+  const queueShown = () => !$('home').hidden && !searchOpen && !(currentTheme && groupOf(themeById.get(currentTheme)));
+  const pollWanted = () => !!user && !!sb && served() && document.visibilityState === 'visible' && queueShown()
+    && (needCatalogue > 0 || queueRows.some(d => d.status === 'queued' || d.status === 'processing'));
+  const otwPoll = () => {
+    if (!pollWanted()) { if (pollTimer != null && typeof clearTimeout === 'function') clearTimeout(pollTimer); pollTimer = null; return; }
+    if (pollTimer != null) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null; if (!pollWanted()) return;
+      if (++pollN % 3 === 0) readProcessing();
+      refreshQueue({quiet: true, poll: true});
+    }, POLL_MS);
+  };
+  document.addEventListener('visibilitychange', () => otwPoll());
   // The band: « 4 on the way · 1 needs you » with up to 3 platform tiles (in the colour of the notebook asked for)
   // and a chevron; home page only (a notebook gets its own signs in R2), absent when nothing is on the way. A failed
   // read: « Couldn't load your videos · Retry », a tap reads again.
@@ -4178,7 +4369,8 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     const ck = `<span class="ck y" aria-hidden="true">${qic('check', 16, 3)}</span>`;
     // P10 A: for a hosted account the server builds the sheets: no computer step, so no « 2 of 3 » either (the two
     // steps done stay; nothing is written in their place in this lot)
-    if (otwMode() === 'hosted') {
+    // A served account with a limit of 0: the computer makes them, so its step stays (Codex pass 3 of #160).
+    if (otwLineMode() === 'hosted') {
       c.innerHTML = `<div class="cl-h"><h2 id="first-h">Get your first sheet</h2></div><ol>
       <li>${ck}<div><div class="t1">Account</div></div></li>
       <li>${ck}<div><div class="t1">${plural(queueRows.length, 'video')} sent</div></div></li></ol>`;
@@ -4206,12 +4398,28 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const rowMsg = () => rowView.msg ? `<p class="rd-msg${rowView.bad ? ' bad' : ''}" role="status">${esc(rowView.msg)}</p>` : '';
   // A computerOnly row's detail: the needs_computer fix's title and steps, with no action button (it is in line
   // already: « Do it on my computer » would only put it back where it is). Open, Move and Remove stay.
-  const computerHtml = () => `<p class="rd-why"><b>Make it on your computer.</b> ${esc(COMPUTER_ONLY_LINE)} Reelbook's server can't open them.</p>`
+  const computerHtml = d => (!toComputer(d) || videoOf(d.url).tag === 'YT' ? `<p class="rd-why"><b>Make it on your computer.</b> ${esc(COMPUTER_ONLY_LINE)} Reelbook's server can't open them.</p>`
+    : d.reason === 'too_long' ? `<p class="rd-why"><b>Make it on your computer.</b> This video is too long for Reelbook's server, so it waits for your computer.</p>`
+    : `<p class="rd-why"><b>Make it on your computer.</b> Reelbook's server could not open this video, so it waits for your computer.</p>`)
     + `<ol class="fx-steps">${COMPUTER_STEPS.map((t, i) => `<li><span class="k" aria-hidden="true">${i + 1}</span><span>${esc(t)}</span></li>`).join('')}</ol>`;
+  // P10 S4: a link that waits for the month's count (decision 19): when, why, the computer, the open-source sentence.
+  const waitsHtml = () => {
+    const m = monthOf(), day = resetDay();
+    if (m.limit === 0) return `<p class="rd-why"><b>Waits for your computer.</b> ${esc(ZERO_WHY)}</p>${ossHtml()}`;
+    return `<p class="rd-why"><b>${day ? `Waits until ${esc(day)}.` : 'Waits for next month.'}</b> You've used your ${m.limit} videos this month. Reelbook makes this one ${day ? `from ${esc(day)}` : 'next month'}, or sooner on your computer if you set one up.</p>${ossHtml()}`;
+  };
+  // The detail's line under its title: why it waits, else what is happening (a queued retry: its reason, Codex pass 1).
+  const rowWhy = d => {
+    if (computerOnly(d)) return computerHtml(d);
+    if (waitsMonth(d)) return waitsHtml();
+    if (qst(d) === 'retry') return `<p class="rd-why">${esc(reasonLine(d))}</p>`;
+    if (busyWaits(d)) return `<p class="rd-why">${esc(BUSY_LINE)}</p>`;
+    return `<p class="rd-why">${(isFix(d) ? FIX_WHY : ROW_WHY)[qst(d)] || (isFix(d) ? FIX_WHY : ROW_WHY).queued}</p>`;
+  };
   const rowHtml = d => {
     const t = d.theme && themeById.get(d.theme), href = webHref(d.url);
     return `${rowHead(d)}
-      ${computerOnly(d) ? computerHtml() : `<p class="rd-why">${(isFix(d) ? FIX_WHY : ROW_WHY)[qst(d)] || (isFix(d) ? FIX_WHY : ROW_WHY).queued}</p>`}
+      ${rowWhy(d)}
       <div class="mlist">${href ? `<a class="mi" href="${esc(href)}" target="_blank" rel="noopener">${qic('open', 22, 2)}<span>Open the video</span></a>` : ''}`
       + (d.status === 'queued' && !isFix(d) ? `<button type="button" class="mi" data-move${moveBusy(d.id) ? ' disabled aria-disabled="true"' : ''}>${qic('move', 22, 2)}<span>${moveBusy(d.id) ? 'Moving…' : 'Move to notebook'}</span><span class="v">${t ? esc(t.title) : 'Auto'}</span></button>` : '')
       + `<button type="button" class="mi red" data-rdel${moveBusy(d.id) ? ' disabled aria-disabled="true"' : ''}>${qic('trash', 22, 2)}<span>Remove</span></button></div>` // Codex pass 3: not while a Move is on its way
@@ -4224,13 +4432,14 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   // Report a problem: a GitHub issue, nothing of the video in it).
   const fixOf = d => {
     const r = reasonOf(d), [P, site] = platformOfUrl(d.url), back = 'Come back here and tap the button below.';
-    if (r === 'signin_required') return {title: `Sign in to ${P} again`, why: `Your computer watches the video in Chrome. ${P} signed it out, so it can't see this ${videoOf(d.url).tag === 'IG' ? 'reel' : 'video'}.`,
+    const hosted = served();
+    if (r === 'signin_required') return {title: `Sign in to ${P} again`, why: hosted ? `Your computer was making this video in Chrome. ${P} signed Chrome out, so it can't see this ${videoOf(d.url).tag === 'IG' ? 'reel' : 'video'}.` : `Your computer watches the video in Chrome. ${P} signed it out, so it can't see this ${videoOf(d.url).tag === 'IG' ? 'reel' : 'video'}.`,
       steps: ['On your computer, open Chrome.', `Go to ${site} and sign in with your account.`, back], act: 'I signed in, try again', ask: "Can't sign in, or don't need this video any more?"};
     if (r === 'quota') return /per day/.test(errText(d))
       ? {title: 'Wait for tomorrow', why: 'Your account reached its daily limit on this backend.', steps: ['The count starts again at midnight UTC.', 'For a higher limit, ask whoever runs this backend.', 'Then come back here and tap the button below.'], act: 'Try again'}
       : {title: 'Make room for new sheets', why: 'Your account reached its limit on this backend.', steps: ['Open a sheet you no longer need.', 'Tap ⋯, then Delete sheet.', back], act: 'I made room, try again'};
-    if (r === 'needs_computer') return {title: 'Make it on your computer', why: 'Reelbook could not open this video. Your computer can, in Chrome.',
-      steps: [...COMPUTER_STEPS, back], act: 'Do it on my computer'};
+    if (r === 'needs_computer') return {title: 'Make it on your computer', why: hosted ? "Reelbook's server could not open this video. Your computer can, in Chrome; until then, it stays in your list." : 'Reelbook could not open this video. Your computer can, in Chrome.',
+      steps: [...COMPUTER_STEPS, back], act: 'Do it on my computer', ask: hosted ? "No computer, or don't need this video any more?" : undefined};
     const why = errText(d).split('\n')[0].trim();
     return {title: 'This video could not be made', why: why || 'Something went wrong while making its sheet.', steps: [], act: 'Try again', report: true};
   };
@@ -4252,7 +4461,20 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const retryHtml = d => `${rowHead(d)}<p class="rd-why">${esc(reasonLine(d))}</p><button type="button" class="btn ghost rd-back" data-rback>Cancel</button>`;
   // What a tap on a row shows: its fix (a retry reason left in error with the computer: the « other » fix), its
   // reason, the hosted retry, or the detail of R2.
-  const viewOf = d => { const s = qst(d); return s === 'retry' ? retryHtml : s !== 'error' ? rowHtml : UNREADABLE.has(reasonOf(d)) ? goneHtml : fixHtml; };
+  // P10 S4 (decisions 12 and 18): a video over the server's length, refused before the download and not counted.
+  // Decision A: a served account can hand it to its computer (« Do it on my computer », as needs_computer does).
+  const longHtml = d => {
+    const busy = retrying.has(String(d.id)), off = busy ? ' disabled aria-disabled="true"' : '';
+    const pc = served() && longHandover() ? `<button type="button" class="btn fx-go" data-fixdone${off}>${busy ? 'Sending…' : 'Do it on my computer'}</button>` : '';
+    // Laurent's wording (30 Nov 2026): why, then the way out (the button), then the open-source line
+    return `${rowHead(d)}<p class="rd-why fx-r">This video is too long</p><p class="fx-sub">During the beta, Reelbook's server makes sheets from videos of up to ${TOO_LONG_MIN} minutes. This one is longer, so it was not made, and it doesn't count in your videos this month. ${pc ? 'Your own computer has no length limit: do it there.' : 'Your own computer has no length limit: add this link there with /reelbook.'}</p>
+      ${pc}${ossHtml()}<button type="button" class="btn ${pc ? 'ghost fx-rm' : 'fx-go'}" data-rdel${off}>${qic('trash', 20, 2)}Remove</button>${rowMsg()}<button type="button" class="btn ghost rd-back" data-rback>Cancel</button>`;
+  };
+  // a retry still in the queue keeps its detail (Open the video, Move, Remove: Codex pass 1 of #160); one in error has
+  // only its reason
+  // Too long: its own detail for a served account only; any other account gets the generic fix with « Try again », as
+  // before this lot (Codex pass 2 of #160: its computer reads only the links in the queue).
+  const viewOf = d => { const s = qst(d); return s === 'retry' ? (d.status === 'queued' ? rowHtml : retryHtml) : s !== 'error' ? rowHtml : UNREADABLE.has(reasonOf(d)) ? goneHtml : reasonOf(d) === 'too_long' && served() ? longHtml : fixHtml; };
   const pickHtml = d => `<div class="rd-h"><h2 id="otw-rh">Move to notebook</h2></div><div class="mlist">`
     + themes.map(t => `<button type="button" class="mi" data-pick="${esc(t.id)}" aria-pressed="${t.id === d.theme}" style="--t:${colorOf(t)}"><span class="nb-badge">${nbIcon(t)}</span><span>${esc(t.title)}</span>${t.id === d.theme ? `<span class="v">${qic('check', 20, 2.5)}</span>` : ''}</button>`).join('')
     + '</div><button type="button" class="btn ghost rd-back" data-rback>Cancel</button>';
@@ -4356,8 +4578,10 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   let gmView = null, gmHtml = '';
   const gmLine = d => {
     const s = qst(d), a = addedOn(d.created_at);
-    if (s === 'error') return `<p class="cst bad" id="otw-cst" role="none">${BANG}<span>Needs you · ${esc(UNREADABLE.has(reasonOf(d)) ? UNREAD_WORDS[reasonOf(d)](d) : fixOf(d).title)}</span></p>`;
-    return `<p class="cst" id="otw-cst" role="none">${(ST[s] || ST.queued)[1]}${a ? ` · added ${a}` : ''}</p>`;
+    if (s === 'error') return `<p class="cst bad" id="otw-cst" role="none">${BANG}<span>Needs you · ${esc(UNREADABLE.has(reasonOf(d)) ? UNREAD_WORDS[reasonOf(d)](d) : reasonOf(d) === 'too_long' ? 'This video is too long' : fixOf(d).title)}</span></p>`;
+    // P10 S4 (Codex pass 1 of #160): why it waits, as its row in « On the way » says it
+    const w = waitLine(d);
+    return `<p class="cst" id="otw-cst" role="none">${(ST[s] || ST.queued)[1]}${a ? ` · added ${a}` : ''}</p>${w ? `<p class="cst gwhy" role="none">${esc(w)}</p>` : ''}`;
   };
   const gmItem = (act, label, icon, o = {}) => `<button type="button" class="it${o.cls ? ' ' + o.cls : ''}" role="menuitem" data-cm="${act}"${o.off ? ' disabled aria-disabled="true"' : ''}><span class="l">${label}${o.sub ? `<small>${o.sub}</small>` : ''}</span>${icon}</button>`;
   const gmBody = d => {
@@ -4365,7 +4589,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       + themes.map(t => `<button type="button" class="it" role="menuitemradio" aria-checked="${t.id === d.theme}" data-cm="pick" data-pick="${esc(t.id)}" style="--t:${colorOf(t)}"><span class="ck">${t.id === d.theme ? qic('check', 18, 2.5) : ''}</span><span class="l">${esc(t.title)}</span>${nbIcon(t)}</button>`).join('');
     const href = webHref(d.url), busy = moveBusy(d.id), t = d.theme && themeById.get(d.theme);
     const err = rowErr.get(String(d.id)); // a removal that failed (or a move refused from the list), as its row says
-    return gmLine(d) + (err ? `<p class="cst bad gerr" role="alert">${esc(err)}</p>` : '') + (needsYou(d) ? gmItem('fix', 'What to do', qic('wrench', 20, 2)) : '')
+    return gmLine(d) + (err ? `<p class="cst bad gerr" role="alert">${esc(err)}</p>` : '') + (needsYou(d) ? gmItem('fix', 'What to do', qic('wrench', 20, 2)) : waitLine(d) ? gmItem('fix', 'Why it waits', qic('clock', 20, 2)) : '')
       + (href ? `<a class="it" role="menuitem" data-cm="open" href="${esc(href)}" target="_blank" rel="noopener"><span class="l">Open the video</span>${qic('open', 20, 2)}</a>` : '')
       + (d.status === 'queued' && !isFix(d) ? gmItem('move', busy ? 'Moving…' : 'Move to notebook', qic('chevR', 18), {sub: t ? esc(t.title) : 'Auto', off: busy}) : '')
       + '<div class="gap" role="separator"></div>' + gmItem('rm', 'Remove', qic('trash', 20, 2), {cls: 'red', off: busy || retrying.has(String(d.id))});
@@ -4470,23 +4694,26 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   let needCatalogue = 0, makeBusy = false, makeAfter = 0;
   // quiet (the read after an Add): a failure keeps the list shown, the row just added in it, instead of the
   // « Couldn't load » band over the +1; the next read says it.
-  const refreshQueue = async ({quiet = false} = {}) => {
+  // A read that failed: the band says so (not after an Add), what was drawn is no longer what is shown, so the next
+  // read that succeeds draws again even with the same rows (Codex pass 3 of #160), and the next read is set.
+  const readFailed = quiet => { if (!quiet) { queueFailed = true; renderBand(); } queueSig = ''; otwPoll(); };
+  const refreshQueue = async ({quiet = false, poll = false} = {}) => {
     const gen = ++queueGen, cols = queueCols;
     try {
       const [list, last] = await Promise.all([
         sb.from('requests').select(cols).neq('status', 'done').order('created_at', {ascending: false}).limit(50),
         sb.from('requests').select('url,status,slug,processed_at').eq('status', 'done').order('processed_at', {ascending: false}).limit(20)
       ]);
-      if (gen !== queueGen) return false;
-      if (list.error && noReason(list.error, cols)) { queueCols = QUEUE_COLS_OLD; return refreshQueue({quiet}); }
+      if (gen !== queueGen) { otwPoll(); return false; } // dropped (a write or a newer read since): the next read is set all the same (Codex pass 3 of #160)
+      if (list.error && noReason(list.error, cols)) { queueCols = QUEUE_COLS_OLD; return refreshQueue({quiet, poll}); }
       // a failed read keeps what is shown, and says so: an empty list is only believed from a successful read
-      if (list.error) { if (!quiet) { queueFailed = true; renderBand(); } return false; }
+      if (list.error) { readFailed(quiet); return false; } // Codex pass 1: the reads go on
       queueFailed = false;
       const gone = id => deleting.has(id) || (removed.has(id) && gen <= removed.get(id)) || (pendingDel && String(pendingDel.row.id) === id);
       const prev = queueRows;
       queueRows = (list.data || []).filter(d => d.status !== 'done' && !gone(String(d.id)));
       const stay = new Set(queueRows.map(d => d.url)); // by address: the row of an Add may still have its temporary id
-      if (prev.some(d => !stay.has(d.url) && !gone(String(d.id)))) needCatalogue++;
+      if (prev.some(d => !stay.has(d.url) && !gone(String(d.id)))) { needCatalogue++; if (otwMode() === 'hosted') setTimeout(readProcessing, 0); } // P10 S4: the month's count may have moved
       for (const [id, g] of removed) if (gen > g) removed.delete(id);
       for (const [id, m] of moving) {
         if (m.at != null && gen > m.at) { moving.delete(id); continue; }
@@ -4506,10 +4733,10 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
           if (!ok) makeAfter = queueGen; else if (needCatalogue === asked) needCatalogue = 0;
         });
       }
-      renderQueue();
+      if (!poll) renderQueue(); else if (queueSigNow() !== queueSig) renderQueueKeep(); else otwPoll(); // the same: nothing redrawn
       return true;
     } catch {
-      if (gen === queueGen && !quiet) { queueFailed = true; renderBand(); }
+      if (gen === queueGen) readFailed(quiet); else otwPoll(); // offline: the next read is set all the same
       return false;
     }
   };
@@ -4553,7 +4780,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const retryRow = async (id, view) => {
     const was = queueRows.find(x => String(x.id) === id); if (!was || retrying.has(id)) return;
     const epoch = queueEpoch, patch = {status: 'queued', note: redoLine(was.note) || null, processed_at: null};
-    if ('reason' in was) patch.reason = null;
+    if ('reason' in was) patch.reason = served() && (reasonOf(was) === 'needs_computer' || (reasonOf(was) === 'too_long' && longHandover())) ? reasonOf(was) : null; // P10 S4: it stays the computer's (decision A: too long too)
     retrying.add(id); rowErr.delete(id); if (view) { view.msg = ''; view.bad = false; } paintRow();
     // only a request still in error is reset (`in`, not a second eq: the harness records eq filters);
     // none touched = the computer moved it meanwhile: re-read, no alarm
@@ -4570,7 +4797,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       if (Array.isArray(data) && !data.length) { refreshQueue(); renderQueue(); return; }
       queueGen++;
       const d = queueRows.find(x => String(x.id) === id); if (d) Object.assign(d, patch);
-      otwSaid(otwMode() === 'computer' ? 'Back in line · your computer tries it on its next run' : 'Back in line');
+      otwSaid(otwMode() === 'computer' || HANDED.has(patch.reason) ? 'Back in line · your computer tries it on its next run' : 'Back in line');
     } catch (e) {
       if (epoch !== queueEpoch) return;
       retrying.delete(id);
@@ -5612,11 +5839,118 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     readVersion().then(paintProblem);
   };
   for (const id of ['prob-mail', 'prob-issue']) onClick(id, () => { paintProblem(); closeSheet(probDlg); });
+  // ---------- P10 S4 (goal 7, decision 20): « Send feedback » ----------
+  // send_feedback(p_body, p_shot, p_context) keeps a text (1 to 4 000 characters), an optional screenshot (a
+  // data:image/jpeg|png|webp;base64 URL of 1.4 M characters at most) and the app's context: its version, the device
+  // (as « Report a problem » gives it) and the screen's size, nothing else. Shown to an account my_processing() says
+  // is served (both functions come with the same schema section); hidden when the function is missing.
+  const SHOT_MAX = 1400000, SHOT_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
+  const fbDlg = $('fb-dlg');
+  // fbShot: the screenshot ready to send. fbJob: the picture being read ({done}), the last one picked; fbSeq is bumped
+  // by each pick and each reset, so a read that ends after another pick is dropped (Codex pass 1 of #160). fbGen: bumped
+  // when the form is reset for another account (an answer that comes after is dropped). fbOwner: whose form it is.
+  // fbSending: the send still being prepared (the picture's conversion): closing the form drops it, nothing goes
+  // (Codex pass 2 of #160). Once the RPC is on its way it is not called back.
+  let fbShot = null, fbBusy = false, fbGone = false, fbSeq = 0, fbJob = null, fbGen = 0, fbOwner = null, fbSending = null;
+  const fbOn = () => !fbGone && served();
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const fbDrop = () => { if (!fbSending) return; fbSending.dropped = true; fbSending = null; fbBusy = false; fbPaint(); };
+  // served accounts only; decision D: there « Send feedback » takes the place of « Ask for a feature ». No longer
+  // served: an open form closes, and a send being prepared is dropped (Codex pass 2 of #160). The function gone from
+  // the backend (fbGone) closes nothing: the form stays open, its draft there to copy, its message seen, and only Send
+  // goes (Codex pass 3 of #160).
+  const paintFeedbackRow = () => {
+    const on = fbOn(); $('s-feedback').hidden = !on; $('s-idea').hidden = !projectMail() || on;
+    if (!served() && fbDlg.open) { fbDrop(); closeSheet(fbDlg); }
+  };
+  const fbSay = (err, done) => {
+    $('fb-err').hidden = !err; $('fb-err').textContent = err || '';
+    $('fb-done').hidden = !done; $('fb-done').textContent = done || '';
+  };
+  // Nothing can change while it is on its way: what is sent is what is shown (Codex pass 1 of #160).
+  const fbPaint = () => {
+    $('fb-send').disabled = fbBusy || fbGone; $('fb-send').hidden = fbGone; $('fb-send').textContent = fbBusy ? 'Sending…' : 'Send';
+    $('fb-close').textContent = fbGone ? 'Close' : 'Cancel';
+    $('fb-body').disabled = fbBusy; $('fb-file').disabled = fbBusy || fbGone;
+    $('fb-shot-info').hidden = !fbShot; $('fb-shot-info').textContent = fbShot ? 'Screenshot attached.' : '';
+  };
+  const fbWho = () => sb && user && backend ? `${backend.url}|${user.id}` : null;
+  // Another account (or signed out): nothing of the form stays, a picture being read or a send on its way is dropped.
+  const fbReset = () => {
+    fbGen++; fbSeq++; fbJob = null; fbShot = null; fbBusy = false; fbOwner = null; fbSending = null;
+    $('fb-body').value = ''; $('fb-file').value = ''; fbSay('', ''); fbPaint();
+    if (fbDlg.open) closeSheet(fbDlg);
+  };
+  const openFeedback = () => {
+    if (fbOwner !== fbWho()) fbReset();
+    fbOwner = fbWho();
+    if (!fbBusy) { fbSeq++; fbJob = null; fbShot = null; $('fb-file').value = ''; fbSay('', ''); }
+    fbPaint(); openSheet(fbDlg); readVersion();
+  };
+  // The screen's size (window.screen), not the window's: the same device gives the same size (Codex pass 1).
+  const screenSize = () => { const s = window.screen, w = Math.round(Number(s && s.width) || 0), h = Math.round(Number(s && s.height) || 0); return w && h ? `${w}×${h}` : 'unknown'; };
+  const readAsUrl = blob => new Promise((ok, ko) => { const r = new FileReader(); r.onload = () => ok(String(r.result || '')); r.onerror = () => ko(r.error); r.readAsDataURL(blob); });
+  // The picture as it is when it fits, else a JPEG of at most 1600 px on its long side.
+  const shotOf = async file => {
+    if (/^image\/(jpeg|png|webp)$/.test(file.type || '')) { const d = await readAsUrl(file); if (d.length <= SHOT_MAX && SHOT_RE.test(d)) return d; }
+    const bmp = await createImageBitmap(file), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
+    cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+    for (const q of [0.85, 0.7, 0.5]) { const d = cv.toDataURL('image/jpeg', q); if (d.length <= SHOT_MAX && SHOT_RE.test(d)) return d; }
+    throw new Error('too big');
+  };
+  $('fb-file').addEventListener('change', () => {
+    const f = $('fb-file').files && $('fb-file').files[0], seq = ++fbSeq; fbShot = null; fbSay('', '');
+    if (!f) { fbJob = null; fbPaint(); return; }
+    const job = {};
+    job.done = shotOf(f).then(d => { if (seq === fbSeq) fbShot = d; },
+      () => { if (seq === fbSeq) { $('fb-file').value = ''; fbSay('This picture could not be attached. Try a screenshot.', ''); } })
+      .then(() => { if (fbJob === job) { fbJob = null; fbPaint(); } });
+    fbJob = job; fbPaint();
+  });
+  const sendFeedback = async () => {
+    const c = sb, uid = user && user.id, gen = fbGen;
+    if (fbBusy || !c || !uid || typeof c.rpc !== 'function') return;
+    if (!String($('fb-body').value || '').trim()) { fbSay('Write a few words first.', ''); $('fb-body').focus(); return; }
+    const me = fbSending = {dropped: false};
+    fbBusy = true; fbSay('', ''); fbPaint();
+    // the picture picked last, once it is ready (Codex pass 1 of #160); one that could not be read stops the send
+    const waited = !!fbJob;
+    while (fbJob) { await fbJob.done; if (gen !== fbGen || me.dropped) return; }
+    if (me.dropped) return;
+    if (waited && !fbShot) { fbSending = null; fbBusy = false; fbPaint(); return; }
+    // still served, the form still open, just before the RPC (Codex pass 2 of #160)
+    if (!fbOn() || !fbDlg.open) { fbSending = null; fbBusy = false; fbPaint(); if (!served() && fbDlg.open) closeSheet(fbDlg); return; }
+    fbSending = null;
+    const body = String($('fb-body').value || '').trim(), shot = fbShot;
+    const context = {version: appVersion || 'unknown', platform: platformOf(), screen: screenSize()};
+    let r; try { r = await c.rpc('send_feedback', {p_body: body, p_shot: shot, p_context: context}); } catch (e) { r = {error: e || {}}; }
+    if (gen !== fbGen) return; // another account since: its form was reset
+    fbBusy = false;
+    if (c !== sb || !user || user.id !== uid) { fbPaint(); return; }
+    if (r && r.error) {
+      const e = r.error;
+      if (fnMissing(r, 'send_feedback')) { fbGone = true; paintFeedbackRow(); fbSay("Feedback can't be sent from here. Use Report a problem instead.", ''); }
+      else if (/too many/.test(String(e.message || ''))) fbSay('Thanks, we have your recent messages. You can send more later.', '');
+      else if (/screenshot/.test(String(e.message || ''))) fbSay('The screenshot could not be sent. Remove it, or try another one.', '');
+      else { console.error('send_feedback:', String(e.message || e)); fbSay('Could not send it. Try again in a moment.', ''); } // the raw message: the console only
+      fbPaint(); return;
+    }
+    // « Sent » only on the id of the row kept (send_feedback returns it): a 404 with an empty body reaches here as
+    // {data: null, error: null} (Codex pass 3 of #160). Anything else: not sent, the draft stays.
+    if (!(r && typeof r.data === 'string' && UUID_RE.test(r.data))) { console.error('send_feedback: no id in the answer'); fbSay('Could not send it. Try again in a moment.', ''); fbPaint(); return; }
+    $('fb-body').value = ''; $('fb-file').value = ''; fbShot = null; fbSeq++;
+    fbSay('', 'Sent. Thank you!'); fbPaint();
+  };
+  $('fb-form').addEventListener('submit', ev => { if (ev && ev.preventDefault) ev.preventDefault(); sendFeedback(); });
+  onClick('s-feedback', openFeedback);
+  onClick('fb-close', () => { fbDrop(); closeSheet(fbDlg); });
+  fbDlg.addEventListener('close', fbDrop); // Escape too
   onClick('prob-close', () => closeSheet(probDlg));
   const paintReelbook = () => {
     const to = projectMail();
     $('s-news').href = REPO; $('s-star').href = REPO;
-    $('s-contact').hidden = $('s-idea').hidden = !to;
+    $('s-contact').hidden = !to; $('s-idea').hidden = !to || fbOn(); // decision D
     $('s-contact').href = mailHref('Reelbook'); $('s-contact-at').textContent = to;
     $('s-idea').href = mailHref('Reelbook: a feature idea', 'What I’d like Reelbook to do: ');
     $('s-report-sub').textContent = to ? 'By email or as a GitHub issue' : 'Opens a GitHub issue, filled in for you';
@@ -6914,7 +7248,8 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const wFacts = () => {
     const meta = user && user.user_metadata, read = wCli && user && wCli.uid === user.id ? wCli.at : null;
     const sheet = sheets.length > 0, mobile = wMobile(), installed = mobile && runsInstalled(), ticked = ls.get(wKey('phone')) === '1';
-    const computer = !!(meta && meta.reelbook_cli_at) || !!read || sheet || !!lastRun || queueRows.some(r => r.processed_at);
+    // P10 S4: for a served account the server makes the sheets: only the computer's own sign-in says it is linked
+    const computer = !!(meta && meta.reelbook_cli_at) || !!read || (!served() && (sheet || !!lastRun || queueRows.some(r => r.processed_at)));
     return {computer, phone: installed || ticked, byTick: ticked && !installed, sheet, mobile, sent: mobile && !computer ? ls.get(wKey('sent')) : null};
   };
   // « Account created » on the first arrival only: a new account, on this device, before any step is done. The read
@@ -6977,8 +7312,29 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     if (android) return `<p>${n === 1 ? T('w.fs.done1a', '1 sheet in your notebooks. From now on: <b>+ Add a video</b>, or share a reel to Reelbook.') : T('w.fs.donena', '{n} sheets in your notebooks. From now on: <b>+ Add a video</b>, or share a reel to Reelbook.').replace('{n}', () => n)}</p>`;
     return `<p>${n === 1 ? T('w.fs.done1', '1 sheet in your notebooks. From now on: <b>+ Add a video</b> or the shortcut.') : T('w.fs.donen', '{n} sheets in your notebooks. From now on: <b>+ Add a video</b> or the shortcut.').replace('{n}', () => n)}</p>`;
   };
+  // P10 S4: a served account's steps: the phone, the first sheet (made by the server), then the computer, optional
+  // (YouTube only), which no count waits for.
+  const wHostedPcBody = f => f.computer ? `<p>${T('w.pc.done', 'Linked. The install line stays in <b>Settings</b>.')}</p>`
+    : `<p>${T('w.pc.hosted', 'For YouTube videos only: Reelbook’s server can’t open them. Your computer can, with your own Claude subscription.')}</p>
+        <div class="actions"><a class="btn ghost sm" href="#settings/computer">${T('w.pc.hostedgo', 'Set up your computer')}</a></div>`;
+  const paintWelcomeHosted = () => {
+    const f = wFacts(), left = [f.phone, f.sheet].filter(d => !d).length, now = !f.phone ? 1 : !f.sheet ? 2 : 0;
+    const cls = (n, done) => done ? 'done' : now === n ? 'now' : '';
+    const chipOf = done => done ? T('w.chip.done', 'Done') : T('w.chip.todo', 'To do');
+    const flash = wBannerOn(f), fl = $('w-flash');
+    fl.hidden = !flash; fl.innerHTML = flash ? T('w.flash', 'Account created for <b>{email}</b>.').replace('{email}', () => esc(user.email || '')) : '';
+    $('w-h1').textContent = left === 2 ? T('w.left2', 'Two steps left') : left === 1 ? T('w.left1', 'One step left') : T('w.left0', 'All set');
+    const sheetBody = f.sheet ? wSheetBody(f) : `<p>${T('w.fs.hosted', 'Share a video from Instagram, TikTok or Facebook, or tap <b>+ Add a video</b> and paste the link. Reelbook’s server makes the sheet in a few minutes: it lands in your notebooks.')}</p>`;
+    const html = wStep(1, cls(1, f.phone), T('w.ph.t', 'Your phone'), chipOf(f.phone), wPhoneBody(f, now === 1))
+      + wStep(2, cls(2, f.sheet), T('w.fs.t', 'Your first sheet'), chipOf(f.sheet), sheetBody)
+      + wStep(3, f.computer ? 'done' : '', T('w.pc.t', 'Your computer'), f.computer ? chipOf(true) : T('w.chip.opt', 'Optional'), wHostedPcBody(f));
+    if (html !== wPainted) { wPainted = html; $('w-steps').innerHTML = html; }
+    $('w-done').className = left ? 'btn ghost' : 'btn';
+  };
   const paintWelcome = () => {
     if (!user) return;
+    paintWelcomeGuide();
+    if (serverMakes()) { paintWelcomeHosted(); return; } // slice 1's flag alone keeps slice 1's three steps (Codex pass 1); a limit of 0 too (pass 2)
     const f = wFacts(), left = [f.computer, f.phone, f.sheet].filter(d => !d).length;
     const now = !f.computer && !f.sent ? 1 : !f.phone ? 2 : !f.sheet ? 3 : 0;
     const cls = (n, done) => done ? 'done' : now === n ? 'now' : '';
@@ -6995,7 +7351,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     $('w-done').className = left ? 'btn ghost' : 'btn';
   };
   const wSync = async () => {
-    const c = sb, uid = user && user.id;
+    const c = sb, uid = user && user.id, gen = authGen; // debt A: an auth event during the read makes its flag stale
     if (!c || !uid || wSyncing || !c.auth || typeof c.auth.getUser !== 'function') return;
     wSyncing = true;
     let r = null;
@@ -7003,6 +7359,8 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     wSyncing = false;
     const u = r && !r.error && r.data && r.data.user;
     if (!u || c !== sb || !user || user.id !== uid || u.id !== uid) return; // offline, or another account since: what is known stays
+    // debt A (Codex pass 1 of #160): an auth event came during the read: none of its answer is kept, read again
+    if (gen !== authGen) { if (!$('welcome').hidden) setTimeout(wSync, 0); return; }
     wCli = {uid, at: (u.user_metadata && u.user_metadata.reelbook_cli_at) || null};
     hostedRead = {uid, at: (u.user_metadata && u.user_metadata.reelbook_hosted_at) || null, token: authNow && authNow.client === c ? authNow.token : null}; otwFollow(); // P10 A
     if (!$('welcome').hidden) paintWelcome();
@@ -7058,15 +7416,62 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const mbOf = b => { const mb = (Number(b) || 0) / 1048576; return mb > 0 && mb < 10 ? String(Math.round(mb * 10) / 10) : String(Math.round(mb)); };
   // P9 S: three rows in Settings › Account (« Links today 4 of 10 », « Sheets 120 of 300 », « Storage 80 of 200 MB »).
   const usageRow = (d, label, v) => `<div class="rb-row">${sIcon(d)}<span class="rb-t">${label}</span><span class="s-v">${v}</span></div>`;
+  // P10 S4: a served account's videos of the month, first, shown even when my_quota() fails (Codex pass 2 of #160).
   const renderUsage = async () => {
     const el = $('s-usage'), uid = user && user.id; el.hidden = true;
     if (!sb || typeof sb.rpc !== 'function' || !uid) return;
-    let r; try { r = await sb.rpc('my_quota'); } catch { return; }
-    const q = r && !r.error && r.data;
-    if (!q || typeof q !== 'object' || !user || user.id !== uid) return;
-    $('s-usage-rows').innerHTML = usageRow(S_IC.link, 'Links today', `${q.requests_today} of ${q.max_requests_per_day}`)
-      + usageRow(S_IC.sheets, 'Sheets', `${q.sheets} of ${q.max_sheets}`) + usageRow(S_IC.disk, 'Storage', `${mbOf(q.storage_bytes)} of ${q.max_storage_mb} MB`);
+    let r; try { r = await sb.rpc('my_quota'); } catch { r = null; }
+    if (!user || user.id !== uid) return;
+    const q = r && !r.error && r.data, quota = !!q && typeof q === 'object';
+    const m = monthOf();
+    if (!quota && !m) return;
+    $('s-usage-rows').innerHTML = (m ? usageRow(S_IC.sheets, 'Videos this month', `${m.used} of ${m.limit}`) : '')
+      + (quota ? usageRow(S_IC.link, 'Links today', `${q.requests_today} of ${q.max_requests_per_day}`)
+      + usageRow(S_IC.sheets, 'Sheets', `${q.sheets} of ${q.max_sheets}`) + usageRow(S_IC.disk, 'Storage', `${mbOf(q.storage_bytes)} of ${q.max_storage_mb} MB`) : '');
+    const day = resetDay();
+    $('s-usage-day').hidden = !quota; // about « Links today »: with it only
+    $('s-usage-month').hidden = !m;
+    $('s-usage-month').textContent = !m ? '' : m.limit === 0 ? "Reelbook's server makes no videos for your account at the moment. For the server to make them, ask whoever runs this backend."
+      : `Reelbook's server makes sheets from ${m.limit} of your videos a month.${day ? ` The count starts again on ${day}.` : ''} YouTube videos made on your computer don't count.`;
     el.hidden = false;
+  };
+  // ---------- P10 S4: what a served account reads (docs/audit-design/P10-hosted.md, slice 2) ----------
+  // The server makes its videos: the computer is optional (YouTube only). Each text below is written only when the
+  // mode changes (the ones a computer account sees are put back as they were): an account the server does not serve
+  // sees nothing change.
+  const HOWTO_EN = {h2: $('howto-2').innerHTML, h3: $('howto-3').innerHTML, tip: $('howto-tip').innerHTML};
+  const PC_EN = {sub: $('s-pc-sub').textContent, lede: $('s-pc-lede').textContent};
+  const W_G2_EN = {h: $('w-g2h').innerHTML, p: $('w-g2p').innerHTML};
+  // Slice 2 only (served(): my_processing() said so); slice 1's flag alone keeps these as they were (Codex pass 1).
+  // A limit of 0 (Codex pass 2 of #160): the computer's texts, with one sentence that says why.
+  let howtoMode = 'computer', pcMode = 'computer';
+  const ZERO_PC = 'For now, Reelbook’s server makes no videos for your account: they are made on your computer.';
+  const paintHowto = () => {
+    const lim = (monthOf() || {}).limit, m = serverMakes() ? `hosted:${lim || ''}` : served() ? 'zero' : 'computer'; if (m === howtoMode) return; howtoMode = m; // the limit too (Codex pass 1)
+    const on = m !== 'computer' && m !== 'zero';
+    $('howto-2').innerHTML = m === 'zero' ? (HOWTO_EN.h2.includes('</strong>') ? HOWTO_EN.h2.replace('</strong>', () => `</strong> ${esc(ZERO_PC)}`) : `${esc(ZERO_PC)} ${HOWTO_EN.h2}`) : on ? `<strong>Then Reelbook makes the sheet</strong> Reelbook's server watches the video and writes the sheet in a few minutes.${lim ? ` Up to ${lim} videos a month.` : ''}` : HOWTO_EN.h2;
+    $('howto-3').innerHTML = on ? `<strong>YouTube videos</strong> Reelbook's server can't open them. Your computer can, if you set one up (Settings › Set up your computer).` : HOWTO_EN.h3;
+    $('howto-tip').innerHTML = on ? `<a href="#settings/computer">Set up your computer</a> for YouTube videos · <a href="${esc(CFG.repo || '#')}" target="_blank" rel="noopener">the Reelbook repository</a>. Notes are taken inside each sheet and session.` : HOWTO_EN.tip;
+  };
+  const paintPcHosted = () => {
+    const m = serverMakes() ? 'hosted' : 'computer'; if (m === pcMode) return; pcMode = m;
+    $('s-pc-sub').textContent = m === 'hosted' ? 'Optional: for YouTube videos' : PC_EN.sub;
+    $('s-pc-lede').textContent = m === 'hosted' ? "Reelbook's server makes your sheets, except from YouTube videos. For those, set up your computer once. After that you only type one command." : PC_EN.lede;
+  };
+  // Written at each paint, in the language shown, and its data-k follows the mode: the language switch of #welcome
+  // (landing.js rewrites every [data-k]) gives the text of the mode on screen (Codex pass 1 of #160).
+  const paintWelcomeGuide = () => {
+    const on = serverMakes(), zero = !on && served(), kh = on ? 'w.g2h.hosted' : 'w.g2h', kp = on ? 'w.g2p.hosted' : zero ? 'w.g2p.zero' : 'w.g2p';
+    $('w-g2h').setAttribute('data-k', kh); $('w-g2p').setAttribute('data-k', kp);
+    $('w-g2h').innerHTML = on ? T(kh, 'Then Reelbook makes the sheet') : T(kh, W_G2_EN.h);
+    $('w-g2p').innerHTML = zero ? T(kp, `${esc(ZERO_PC)} ${W_G2_EN.p}`) : on ? T(kp, 'Reelbook’s server watches each video and writes the sheet: photos, why, key points, the steps in order. It can’t open YouTube videos: those are made on your computer, if you set one up in Settings.') : T(kp, W_G2_EN.p);
+  };
+  // After a read of my_processing() that changed something: everything that shows it.
+  const procPaint = () => {
+    if (!user) return;
+    renderQueueKeep(); paintHowto(); paintAddMonth(); paintFeedbackRow();
+    if (!$('welcome').hidden) paintWelcome();
+    if (!$('settings').hidden) { paintPcHosted(); renderUsage(); }
   };
   // L28: Settings › iPhone shortcut. One active key per account (capture_tokens): made here, its secret shown once
   // (only its SHA-256 is stored; nothing kept on the device), revoked here. The section shows only once a select on
@@ -7181,6 +7586,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     $('s-root').hidden = !!sub;
     for (const k of S_SUBS.keys()) $('s-' + k).hidden = k !== sub;
     renderUsage(); paintReelbook(); paintAppInstall(); paintInvites(); // P8 R12: « Invites left »
+    paintPcHosted(); paintFeedbackRow(); readProcessing(); // P10 S4
     $('shortcut-token').textContent = ''; $('shortcut-new').hidden = true; scErr(''); $('shortcut-icloud').hidden = true; loadShortcut(); // a key is shown once
     $('s-sessions').hidden = sessionsOk;
     // Old one-page sessions left on an older backend: hidden by the app, rebuilt as v2 by requeue-sessions + /reelbook.
@@ -8252,6 +8658,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     if (glDlg && glDlg.open) closeSheet(glDlg); // P11 G3a
     route();
     if (user && sb && !$('home').hidden) refreshQueue();
+    otwPoll(); // P10 S4: a page without the list stops the reads
   });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && user && !$('home').hidden) refreshQueue(); });
 
@@ -8269,7 +8676,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     if (booted !== identity) {
       if (authSubscription) authSubscription.unsubscribe();
       authSubscription = null;
-      booted = identity; peeked = false;
+      booted = identity; peeked = false; proc = null;
       recvDrop(); kindDrop(); glDrop(); resetQueue(); sb = null; user = null; sheets = []; bySlug = new Map(); setSessions([]); copyingSlugs = new Set(); sessionsOk = true; v1Hidden = 0; notesIndex = new Set(); noteBodies = new Map(); noteEdits.clear(); practiceOk = false; lastDone = new Map(); levels = new Map(); levelsOk = false; tech = null; practiceGen++; pageLog = null; ended = null; storyReset(); signed.clear(); cache.clear(); loadError = '';
     }
     // L27: a visitor's demo creates no Supabase client; a device with an account kept starts it as usual (its own
@@ -8291,6 +8698,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       // No awaits inside the auth callback (supabase-js holds its auth lock there): render, then load.
       const {data} = client.auth.onAuthStateChange((ev, session) => {
         if (client !== sb) return;
+        authGen++; // P10 S4, debt A: a read started before this event answers for an older session
         const flowOver = sessionArrived(ev, session ? session.user : null);
         authNow = session && session.access_token ? {client, token: session.access_token, exp: Number(session.expires_at) || 0} : null;
         otwSession(ev, session); // P10 A: this session is newer than a getUser() read made before it
@@ -8300,16 +8708,18 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
           // No session but still stored: the auth server is out of reach (offline). The cached view stays; a later
           // TOKEN_REFRESHED or SIGNED_IN of the same user loads the fresh catalogue.
           if (!next && kept && kept.id === user.id) return;
-          if (next && next.id === user.id) { peeked = false; user = next; otwFollow(); setTimeout(() => { if (client === sb && user) reload({shown: true}); }, 0); return; }
+          if (next && next.id === user.id) { peeked = false; user = next; otwFollow(); setTimeout(() => { if (client === sb && user) { reload({shown: true}); readProcessing(); } }, 0); return; }
           peeked = false; // another user, or a session removed (revoked): handled as a change below
         }
         const changed = (next && next.id) !== (user && user.id);
+        if (changed) fbReset(); // P10 S4 (Codex pass 1 of #160): nothing of the last account's feedback stays
         if (changed && user) clearUserCache(user.id); // signed out (button, reset, revoked session) or another account
         user = next;
         if (changed) { recvDrop(); kindDrop(); glDrop(); resetQueue(); sheets = []; bySlug = new Map(); setSessions([]); copyingSlugs = new Set(); sessionsOk = true; v1Hidden = 0; notesIndex = new Set(); noteBodies = new Map(); noteEdits.clear(); practiceOk = false; lastDone = new Map(); levels = new Map(); levelsOk = false; tech = null; practiceGen++; pageLog = null; ended = null; storyReset(); signed.clear(); cache.clear(); loadError = ''; }
         if (changed || ev === 'INITIAL_SESSION' || ev === 'PASSWORD_RECOVERY' || flowOver) route();
         if (!changed) otwFollow(); // P10 A: the same account, refreshed with (or without) the server's flag
         if (changed && user) setTimeout(() => { if (client === sb && user) reload(); }, 0);
+        if (user) setTimeout(() => { if (client === sb && user) readProcessing(); }, 0); // P10 S4: who the server serves
       });
       authSubscription = data.subscription;
     }

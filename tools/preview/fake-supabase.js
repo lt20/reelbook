@@ -18,6 +18,12 @@
 //   ?quota=full                     and a new link is refused: « quota: 10 links per day » (P0001, HTTP 400)
 //   ?confirm=off                    signUp gives a session at once (email confirmation off, today's hosted project)
 //   ?own                            nothing here: pick an own backend in the app; a code may be longer than 6 digits
+//   ?served=<used>                  P10 S4: my_processing() says the server serves this account, <used> of 10 this month;
+//                                   send_feedback() answers (nothing kept); without it, both PGRST202
+//   &waiting=paused|month_cap|day_cap  and my_processing() says why the server takes nothing now (lot S1c's field)
+//   &limit=<n>                      its monthly limit (10 by default; 0: the server makes nothing for this account)
+//   &caps=too_long_handover         lot S1c's `caps`: the server leaves a too-long video handed to the computer
+//   &fb=empty|gone                  send_feedback() answers nothing (a 404 with an empty body), or is missing (PGRST202)
 //   ?hosted                         P10 A: the server works for this account (user_metadata.reelbook_hosted_at): on the
 //                                   hosted backend (the preview's default) the app is in its hosted mode
 //   ?resend=soon|hour|offline       resend and resetPasswordForEmail answer that (L41); ?net=off: every auth call fails
@@ -271,6 +277,13 @@
           : (name === 'share_invites' || name === 'my_invites') && params.has('invites') ? {data: {left: +params.get('invites'), total: 2}, error: null, status: 200}
           : name === 'pending_share_invite' || name === 'ack_share_invite' ? {data: null, error: null, status: 200}
           : name === 'join_waitlist' && params.has('seats') ? {data: 'ok', error: null, status: 200}
+          // P10 S4: ?served=<used> (of 10, from 1 December): my_processing() serves this account; send_feedback() keeps nothing
+          : name === 'my_processing' && params.has('served') ? {data: {served: true, used: +params.get('served') || 0, limit: params.has('limit') ? +params.get('limit') : 10, resets_at: '2026-12-01T00:00:00Z', ...(params.has('waiting') ? {waiting: params.get('waiting')} : {}), ...(params.has('caps') ? {caps: params.get('caps').split(',')} : {})}, error: null, status: 200}
+          // the id of the row kept (the app says « Sent » on it only); &fb=empty: a 404 with an empty body as supabase-js
+          // gives it (204, nothing); &fb=gone: the function missing (PGRST202)
+          : name === 'send_feedback' && params.has('served') ? (params.get('fb') === 'empty' ? {data: null, error: null, status: 204}
+            : params.get('fb') === 'gone' ? {data: null, error: {code: 'PGRST202', message: 'Could not find the function public.send_feedback(p_body, p_context, p_shot) in the schema cache'}, status: 404}
+            : {data: '00000000-0000-4000-8000-000000000f1b', error: null, status: 200})
           : name === 'my_quota' && params.has('quota')
           ? {data: {requests_today: params.get('quota') === 'full' ? 10 : (D.requests || []).filter(r => String(r.created_at || '').slice(0, 10) === now().slice(0, 10)).length,
               max_requests_per_day: 10, sheets: (D.sheets || []).length, max_sheets: 300, storage_bytes: 80 * 1048576, max_storage_mb: 200}, error: null, status: 200}

@@ -53,6 +53,7 @@ const sheetDocument = {
 // page.history.go(-1) is the browser's Back button.
 // The query of `href` is location.search; page.focused journals the ids focused, in order (R10).
 // `globals`: more globals of the page's realm, e.g. Safari's ClipboardItem and Blob (R10).
+// `make`: tag -> an element document.createElement gives instead of the plain one, or null (P10 S4: a canvas).
 // IndexedDB as the app uses it (open, one 'kv' store, get / put; a ranged delete is not supported and fails).
 const fakeIndexedDB = store => ({
   open() {
@@ -68,7 +69,7 @@ const fakeIndexedDB = store => ({
     return r;
   }
 });
-async function app({remembered, sessions = {}, stored = {}, tables = null, failing = {}, writes = {}, hash = '', dom = false, library = [{id: 'strength', title: 'Strength', groups: []}], nav = {}, idb = null, hold = () => null, missing = [], fetch = null, confirm = null, timerCap = Infinity, href = 'https://app.example.test/reelbook/', win = {}, rpc = null, docEl = null, auth = null, cfg = null, getUser = null, source = null, history = null, globals = {}} = {}) {
+async function app({remembered, sessions = {}, stored = {}, tables = null, failing = {}, writes = {}, hash = '', dom = false, library = [{id: 'strength', title: 'Strength', groups: []}], nav = {}, idb = null, hold = () => null, missing = [], fetch = null, confirm = null, timerCap = Infinity, href = 'https://app.example.test/reelbook/', win = {}, rpc = null, docEl = null, auth = null, cfg = null, getUser = null, source = null, history = null, globals = {}, make = null} = {}) {
   const elements = new Map();
   const storage = new Map([...(remembered ? [['rb.backend', JSON.stringify(remembered)]] : []), ...Object.entries(stored)]);
   const clients = [], appended = [], clicked = [];
@@ -98,7 +99,7 @@ async function app({remembered, sessions = {}, stored = {}, tables = null, faili
     back() { this.go(-1); }, forward() { this.go(1); }
   };
   if (stack) stack.go = n => history.go(n); // the browser's Back (-1) and Forward (1) buttons
-  const focused = [];
+  const focused = [], timers = [];
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
       hidden: true, disabled: false, value: '', textContent: '', innerHTML: '',
@@ -113,7 +114,10 @@ async function app({remembered, sessions = {}, stored = {}, tables = null, faili
     URL, URLSearchParams, console,
     crypto: globalThis.crypto, // Web Crypto, as every browser has it (L28: the shortcut key and its SHA-256)
     // timers run as microtasks; one of timerCap ms or more never fires (a test that waits for the work, not the time)
-    setTimeout: (fn, ms) => { if (tables && !(ms >= timerCap)) queueMicrotask(fn); },
+    // (P10 S4: those are kept in page.timers, {fn, ms, cleared}, for a test to run by hand; each timer has an id, and
+    // clearTimeout marks it cleared)
+    setTimeout: (fn, ms) => { const t = {fn, ms, cleared: false}; timers.push(t); if (tables && !(ms >= timerCap)) queueMicrotask(() => { if (!t.cleared) fn(); }); return timers.length; },
+    clearTimeout: id => { const t = timers[id - 1]; if (t) t.cleared = true; },
     location: {
       href, origin: new URL(href).origin, pathname: new URL(href).pathname, search: new URL(href).search,
       get hash() { return currentHash; },
@@ -148,7 +152,7 @@ async function app({remembered, sessions = {}, stored = {}, tables = null, faili
       body: {insertAdjacentHTML() {}},
       // L42b: a script the app adds (Turnstile's), journalled in page.appended; a test fires its onload / onerror
       head: {appendChild(n) { appended.push(n); return n; }},
-      createElement: tag => made(tag),
+      createElement: tag => (make && make(tag)) || made(tag), // `make`: a test's own element (P10 S4: a canvas)
       addEventListener(type, listener) { (docAll[type] = docAll[type] || []).push(listener); },
       title: 'Reelbook'
     },
@@ -218,7 +222,7 @@ async function app({remembered, sessions = {}, stored = {}, tables = null, faili
   vm.runInContext(source ? source(script) : script, context);
   await Promise.resolve();
   return {
-    element, clients, storage, appended, clicked, focused, history: stack,
+    element, clients, storage, appended, clicked, focused, history: stack, timers,
     window: context.window, // e.g. window.turnstile, set when a test loads Cloudflare's script (L42b)
     location: context.location, // e.g. a mailto: the app opened by setting location.href (L26)
     async fire(id, type = 'click') {

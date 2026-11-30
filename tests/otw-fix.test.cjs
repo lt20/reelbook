@@ -175,6 +175,8 @@ test('R3: hosted mode: the retries are « We\'re retrying », with no action and
   await page.fire('otw-band');
   const q = page.element('queue').innerHTML;
   assert.match(q, /<h3 class="otw-sec">We(&#39;|')re retrying <span class="n">2<\/span><\/h3>/);
+  // slice 1 (the flag, no my_processing()): Not started is a queued request, in either mode; a served account's queued
+  // retry (P10 S4) is in tests/p10-s4.test.cjs
   assert.equal(sectionOf(page, 'q'), 'Not started', 'Not started is a queued request, in either mode');
   assert.doesNotMatch(q, /otw-sec needs|class="st fail"/, 'no red');
   assert.match(rowOf(page, 'f'), /<small class="why">Instagram didn(&#39;|')t let us in this time\. We(&#39;|')ll try again: nothing to do on your side\.<\/small>/);
@@ -348,7 +350,7 @@ test('R3: one list of reasons: the column\'s check (schema.sql, additive and ide
   const expected = ['signin_required', 'quota', 'needs_computer', 'private', 'removed', 'restricted', 'not_video', 'fetch_blocked', 'processing_failed', 'daily_cap', 'other'];
   // P10 slice 2: too_long is written by the hosted server only (worker_settle); the app shows it from lot S4 on
   assert.deepEqual(list(check), [...expected, 'too_long']);
-  assert.deepEqual(list(/const REASONS = \[([^\]]+)\]/.exec(app)[1]), expected);
+  assert.deepEqual(list(/const REASONS = \[([^\]]+)\]/.exec(app)[1]), [...expected, 'too_long']); // P10 S4: shown by the app
   assert.deepEqual([...(/REASONS = \(([^)]+)\)/.exec(rb)[1]).matchAll(/"([a-z_]+)"/g)].map(m => m[1]), expected);
   assert.match(sql, /alter table public\.requests add column if not exists reason text;\nalter table public\.requests drop constraint if exists requests_reason_check;\nalter table public\.requests add constraint requests_reason_check/);
   assert.doesNotMatch(check, /not null/, 'nullable: null until the video fails');

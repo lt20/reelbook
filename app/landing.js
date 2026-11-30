@@ -527,8 +527,15 @@
       'w.gh': 'Comment ça marche',
       'w.g1h': 'Sur le téléphone, envoie',
       'w.g1p': 'Une technique te plaît dans ton fil : Partager, Reelbook. La vidéo attend dans la file. Le téléphone ne fait rien de plus.',
+      // P10 S4: a served account (the server makes its videos; the computer is optional, YouTube only)
+      'w.g2h.hosted': 'Puis Reelbook fait la fiche',
+      'w.g2p.hosted': 'Le serveur de Reelbook regarde chaque vidéo et écrit la fiche : photos, pourquoi, points clés, étapes dans l’ordre. Il ne peut pas ouvrir les vidéos YouTube : celles-là se font sur ton ordinateur, si tu en configures un dans Settings.',
+      'w.pc.hosted': 'Seulement pour les vidéos YouTube : le serveur de Reelbook ne peut pas les ouvrir. Ton ordinateur, lui, peut en faire des fiches, avec ton propre abonnement Claude.',
+      'w.pc.hostedgo': 'Configurer ton ordinateur', 'w.chip.opt': 'Facultatif',
+      'w.fs.hosted': 'Partage une vidéo depuis Instagram, TikTok ou Facebook, ou touche <b>+ Add a video</b> et colle le lien. Le serveur de Reelbook fait la fiche en quelques minutes : elle arrive dans tes carnets.',
       'w.g2h': 'Sur l’ordinateur, lance',
       'w.g2p': 'Tape <code>/reelbook</code> dans Claude Code quand tu veux. Garde Chrome ouvert au premier plan, connecté à Instagram, TikTok ou Facebook si tes vidéos en viennent (YouTube ne demande rien). Claude regarde chaque vidéo et écrit la fiche : photos, pourquoi, points clés, étapes dans l’ordre. Sur un Mac, il peut aussi tourner chaque nuit : <code>tools/nightly.sh install</code>.',
+      'w.g2p.zero': 'Pour l’instant, le serveur de Reelbook ne fait aucune vidéo pour ton compte : elles se font sur ton ordinateur. Tape <code>/reelbook</code> dans Claude Code quand tu veux. Garde Chrome ouvert au premier plan, connecté à Instagram, TikTok ou Facebook si tes vidéos en viennent (YouTube ne demande rien). Claude regarde chaque vidéo et écrit la fiche : photos, pourquoi, points clés, étapes dans l’ordre. Sur un Mac, il peut aussi tourner chaque nuit : <code>tools/nightly.sh install</code>.', // P10 S4: a served account with a limit of 0 (Codex pass 2 of #160)
       'w.g3h': 'À l’entraînement, ouvre la fiche',
       'w.g3p': 'Déplace une fiche d’un groupe à l’autre, ajoute tes notes, compose une séance à partir de plusieurs carnets. Sur le tapis, ouvre la fiche : le geste d’abord, en images. Touche <b>Noter</b>.'
     },
@@ -675,8 +682,15 @@
       'w.gh': 'How it works',
       'w.g1h': 'On your phone, send',
       'w.g1p': 'A technique catches your eye in your feed: Share, Reelbook. The video waits in the queue. That’s all the phone does.',
+      // P10 S4: a served account (the server makes its videos; the computer is optional, YouTube only)
+      'w.g2h.hosted': 'Then Reelbook makes the sheet',
+      'w.g2p.hosted': 'Reelbook’s server watches each video and writes the sheet: photos, why, key points, the steps in order. It can’t open YouTube videos: those are made on your computer, if you set one up in Settings.',
+      'w.pc.hosted': 'For YouTube videos only: Reelbook’s server can’t open them. Your computer can, with your own Claude subscription.',
+      'w.pc.hostedgo': 'Set up your computer', 'w.chip.opt': 'Optional',
+      'w.fs.hosted': 'Share a video from Instagram, TikTok or Facebook, or tap <b>+ Add a video</b> and paste the link. Reelbook’s server makes the sheet in a few minutes: it lands in your notebooks.',
       'w.g2h': 'On your computer, run',
       'w.g2p': 'Type <code>/reelbook</code> in Claude Code whenever you like. Keep Chrome open in the foreground, signed in to Instagram, TikTok or Facebook if your videos come from there (YouTube needs nothing). Claude watches each video and writes the sheet: photos, why, key points, the steps in order. On a Mac it can also run every night: <code>tools/nightly.sh install</code>.',
+      'w.g2p.zero': 'For now, Reelbook’s server makes no videos for your account: they are made on your computer. Type <code>/reelbook</code> in Claude Code whenever you like. Keep Chrome open in the foreground, signed in to Instagram, TikTok or Facebook if your videos come from there (YouTube needs nothing). Claude watches each video and writes the sheet: photos, why, key points, the steps in order. On a Mac it can also run every night: <code>tools/nightly.sh install</code>.', // P10 S4: a served account with a limit of 0 (Codex pass 2 of #160)
       'w.g3h': 'When you train, open the sheet',
       'w.g3p': 'Move a sheet to another group, add your notes, build a session from several notebooks. On the mat, open the sheet: the move first, in pictures. Tap <b>Log</b>.'
     }

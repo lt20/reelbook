@@ -22,6 +22,19 @@ Two parts:
 This is a tinkerer's tool. It works, we use it daily, but it leans on Claude Code, a Chrome
 extension and the way Instagram renders videos today. Read *What can break* before you start.
 
+## Run Reelbook yourself
+
+Reelbook is open source, so you can run your own copy instead of letting Reelbook's server make your sheets.
+Your own computer then watches the videos and writes the sheets, with your own Claude subscription: no monthly
+count, no length limit, and YouTube videos work too. Your sheets can stay on the hosted backend, or, for no limits
+at all, live in your own Supabase project (its free tier is enough).
+
+What you need: a computer (Mac, Linux or Windows), a Claude plan that includes Claude Code, and Chrome with the
+Claude in Chrome extension. You set it up once, then you type one command whenever you want your videos made, or
+let a Mac do it every night.
+
+The steps are in *What you need* and *Quick start* below.
+
 ## What you need
 
 - **Claude Code** with a Pro plan or above, and the **Claude in Chrome** extension installed in
