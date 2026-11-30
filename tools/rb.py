@@ -40,6 +40,14 @@
                                 rebuilds it as exercise sheets + a session; skips a URL already queued or processing.
                                 For backends that still hold v1 sessions: the app no longer shows them
                                 (Settings counts them) and nothing writes them any more
+    rb.py news [--once]         what a newer published version of Reelbook brings (app/releases.json of the published
+                                app against this folder's), then the command to update; nothing when this computer is
+                                up to date or the list cannot be read (a line on stderr, exit 0: never fails a run).
+                                --once: only a version not announced yet by --once (~/.config/reelbook/news.json), for
+                                the night run's phone notice
+    rb.py update                show what the newer version brings, ask « Update now? [y/N] » in a terminal, then
+                                git pull --ff-only this folder. Refused without a terminal: the user decides, never a
+                                run of the skill or of the night
     rb.py requeue-stuck [--hours N] [--dry-run]
                                 put back in the queue every request left « processing » for more than N hours
                                 (default 6) by a run that died (Mac asleep, crash); run first by nightly.sh and the skill
@@ -141,7 +149,7 @@ meta.json of a session folder (meta.json + one sheet sub-folder per exercise, no
     `kind` and `exercises` only serve this migration now; `publish` writes kind "sheet" and leaves
     `exercises` to its default.
 """
-import hashlib, json, os, re, sys, time, getpass, mimetypes, pathlib, urllib.request, urllib.parse, urllib.error, unicodedata
+import hashlib, json, os, re, subprocess, sys, time, getpass, mimetypes, pathlib, urllib.request, urllib.parse, urllib.error, unicodedata
 from html.parser import HTMLParser
 
 CFG_PATH = pathlib.Path(os.environ.get("REELBOOK_CONFIG") or "~/.config/reelbook/config.json").expanduser()
@@ -1714,10 +1722,108 @@ def cmd_glossary(args):
     else:
         die(GLOSSARY_USAGE)
 
+# ---------- news: a newer version of the computer's side (skill, rb.py, night run), announced, never installed alone
+RB_FILE = pathlib.Path(__file__).resolve()
+ROOT = RB_FILE.parent.parent
+RELEASES_FILE = ROOT / "app" / "releases.json"
+RELEASES_URL = os.environ.get("REELBOOK_RELEASES_URL") or "https://lt20.github.io/reelbook/releases.json"
+NEWS_PATH = CFG_PATH.parent / "news.json"
+UPDATE_USAGE = "usage: rb.py update"
+
+def _releases(text):
+    """The entries of a releases.json, newest first. ValueError when the file is not one."""
+    d = json.loads(text)
+    rel = d.get("releases") if isinstance(d, dict) else None
+    if not isinstance(rel, list):
+        raise ValueError("no releases list")
+    for r in rel:
+        v = r.get("version") if isinstance(r, dict) else None
+        notes = r.get("notes") if isinstance(r, dict) else None
+        if not (type(v) is int and v >= 1 and isinstance(notes, list) and notes
+                and all(isinstance(n, str) and n.strip() for n in notes)):
+            raise ValueError(f"malformed release: {r!r}")
+    return sorted(rel, key=lambda r: -r["version"])
+
+def _installed_version():
+    """The newest version in this folder's app/releases.json; 0 when it has none."""
+    try:
+        rel = _releases(RELEASES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    return rel[0]["version"] if rel else 0
+
+def _published_releases():
+    """The published list, newest first; None when it cannot be read (offline, a page being deployed)."""
+    try:
+        req = urllib.request.Request(RELEASES_URL, headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return _releases(r.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):   # URLError is an OSError
+        return None
+
+def _home(path):
+    home = str(pathlib.Path.home())
+    return "~" + str(path)[len(home):] if str(path).startswith(home + os.sep) else str(path)
+
+def _news_lines(newer, have):
+    """What the versions newer than `have` bring, oldest first, so that it reads in order."""
+    lines = [f"Reelbook {newer[0]['version']} is out (this computer has {have}). What it brings:"]
+    for r in sorted(newer, key=lambda r: r["version"]):
+        lines += [f"- {n.strip()}" for n in r["notes"]]
+    return lines
+
+def cmd_news(args):
+    once = args == ["--once"]
+    if args and not once:
+        die("usage: rb.py news [--once]")
+    pub = _published_releases()
+    if pub is None:
+        print("rb: could not read the published versions (offline?): no news", file=sys.stderr); return
+    have = _installed_version()
+    newer = [r for r in pub if r["version"] > have]
+    if not newer:
+        return
+    if once:
+        try:
+            seen = json.loads(NEWS_PATH.read_text()).get("announced", 0)
+        except (OSError, ValueError, AttributeError):
+            seen = 0
+        if type(seen) is int and newer[0]["version"] <= seen:
+            return
+        NEWS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        NEWS_PATH.write_text(json.dumps({"announced": newer[0]["version"]}))
+    print("\n".join(_news_lines(newer, have) + [f"Update when you want, in a terminal: python3 {_home(RB_FILE)} update"]))
+
+def cmd_update(args):
+    if args:
+        die(UPDATE_USAGE)
+    pub = _published_releases()
+    if pub is None:
+        die("could not read the published versions: check the connection and try again")
+    have = _installed_version()
+    newer = [r for r in pub if r["version"] > have]
+    if not newer:
+        print(f"Up to date: version {have}."); return
+    print("\n".join(_news_lines(newer, have)))
+    if not sys.stdin.isatty():
+        die("run it yourself in a terminal: it asks before it changes anything")
+    try:
+        answer = input("Update now? [y/N] ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in ("y", "yes", "o", "oui"):
+        print("Nothing changed."); return
+    r = subprocess.run(["git", "-C", str(ROOT), "pull", "--ff-only", "-q"], capture_output=True, text=True)
+    if r.returncode:
+        die(f"could not update ({(r.stderr or r.stdout).strip() or 'git pull failed'}). Nothing changed. "
+            "Run the install command of the app's Settings page instead: it updates in place")
+    print(f"Updated: this computer has version {_installed_version()}.")
+
 COMMANDS = {"login": cmd_login, "whoami": cmd_whoami, "themes": cmd_themes, "library": cmd_library, "add-theme": cmd_add_theme, "queue": cmd_queue, "claim": cmd_claim, "publish": cmd_publish,
             "done": cmd_done, "error": cmd_error, "list": cmd_list, "delete": cmd_delete,
             "requeue-sessions": cmd_requeue_sessions, "requeue-stuck": cmd_requeue_stuck,
-            "backfill-search": cmd_backfill_search, "backfill-tags": cmd_backfill_tags, "glossary": cmd_glossary}
+            "backfill-search": cmd_backfill_search, "backfill-tags": cmd_backfill_tags, "glossary": cmd_glossary,
+            "news": cmd_news, "update": cmd_update}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:

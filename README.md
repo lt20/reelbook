@@ -90,6 +90,8 @@ plays. A video left « in progress » by a run that died goes back to the queue 
 (`rb.py requeue-stuck`). After the queue, and on a night when it is empty too, a second run without
 Chrome lets the glossary pass read the technique sheets it has not read yet, at most 10 a night
 (`run --glossary-max N`).
+A newer version of Reelbook is never installed by the night: the log and one phone notice say what it brings,
+and you update when you want with `python3 ~/reelbook/tools/rb.py update` (it shows the news and asks first).
 
 - `tools/nightly.sh check` shows what a run would do, `run --max 1` tries one video now,
   `uninstall` removes it.
@@ -273,6 +275,11 @@ extension exist there, the tools are plain Python + Pillow) but have not been tr
 Issues and pull requests welcome, in particular for: TikTok, YouTube and Facebook page quirks, a Windows or Linux
 run of the skill, better templates for yoga and fight sheets. Keep the app static with no build
 step (one page plus a few plain scripts), and the tools standard-library plus Pillow.
+
+A change that a user of the computer can notice (the skill, `rb.py`, the night run, the installers) adds an entry
+to `app/releases.json`, the next version number with its date and one to four short notes on what it changes for
+them: that list is how a computer learns that a newer version exists (`rb.py news`). A change without an entry is
+never announced.
 
 Pull requests run two jobs in GitHub Actions; `auth-flow` is required before merging to `main`.
 Run them locally:

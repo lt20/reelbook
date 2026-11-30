@@ -1,0 +1,13 @@
+{
+  "about": "Versions of the computer's side of Reelbook (the /reelbook skill, rb.py, the night run), newest first. rb.py news compares this published list with the copy installed on the computer, tells the user what a newer version brings, and rb.py update installs it only when they say yes. Add an entry with every change a user of the computer can notice; a change without an entry is never announced.",
+  "releases": [
+    {
+      "version": 1,
+      "date": "2026-11-10",
+      "notes": [
+        "Technique notebooks (kitesurf, foil, fight…) explain their own words: /reelbook and the night run find them in your sheets, and a tap on an underlined word opens its definition.",
+        "This computer tells you when a new version is out and what it brings. Nothing is installed until you run rb.py update and say yes."
+      ]
+    }
+  ]
+}

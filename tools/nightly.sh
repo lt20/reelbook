@@ -15,6 +15,8 @@
 # After the queue, and when it is empty too, the night catches up the glossary: the sheets of the technique
 # notebooks that no glossary pass has read yet (rb.py glossary pending; sheets made by another engine, or older
 # than the glossary) get one more Claude run, without Chrome, a few sheets a night.
+# A newer version of Reelbook is never installed by the night: the log and one phone notice say what it brings
+# (rb.py news), and the user runs rb.py update if they want it.
 # Every run first puts back in the queue the requests a dead run left « processing » (rb.py requeue-stuck).
 # A Mac asleep at the scheduled time catches up on wake, but only within 3 hours: later, the
 # night is skipped rather than opening tabs in front of you.
@@ -113,6 +115,18 @@ queued() {  # number of queued requests, fails with rb.py's exit code
   printf '%s\n' "$out" | grep -c '^{' || true  # grep -c exits 1 on a count of 0: an empty queue is not a failure
 }
 
+# night_news: a newer version of Reelbook is announced, never installed: the user runs rb.py update if they want it.
+# One log line every night while it waits, the phone notice once per version (rb.py news --once). Never fails a run.
+night_news() {
+  local news
+  news="$(cd "$REPO" && python3 tools/rb.py news 2>/dev/null)" || return 0
+  [ -n "$news" ] || return 0
+  log "news: $(printf '%s\n' "$news" | head -1) $(printf '%s\n' "$news" | tail -1)"
+  news="$(cd "$REPO" && python3 tools/rb.py news --once 2>/dev/null)" || return 0
+  [ -n "$news" ] && notify "$news"
+  return 0
+}
+
 cmd_check() {
   echo "repo:    $REPO"
   echo "claude:  ${CLAUDE:-not found}"
@@ -120,6 +134,7 @@ cmd_check() {
   local waiting
   if waiting="$(glossary_waiting)"; then echo "glossary: $waiting sheet(s) waiting for the pass"
   else echo "glossary: rb.py glossary pending failed (no glossary on this backend, or run rb.py login)"; fi
+  echo "news:    $(cd "$REPO" && python3 tools/rb.py news 2>/dev/null | head -1 | grep . || echo 'up to date, or offline')"
   echo "screen:  $(screen_locked && echo locked || echo unlocked)"
   echo "power:   $(on_battery && echo "battery (a run would be skipped)" || echo "AC")"
   echo "notify:  $([ -n "${REELBOOK_NOTIFY_URL:-${RALPH_NOTIFY_URL:-}}" ] && echo on || echo off)"
@@ -157,6 +172,7 @@ cmd_run() {
     local now=$((10#$(date +%H) * 60 + 10#$(date +%M))) sched=$((10#${at%%:*} * 60 + 10#${at##*:}))
     if [ $(((now - sched + 1440) % 1440)) -gt 180 ]; then log "more than 3 h after $at: skipped"; exit 0; fi
   fi
+  night_news
   # a run that died (sleep, crash) leaves its request « processing », out of the queue for good
   (cd "$REPO" && python3 tools/rb.py requeue-stuck 2>&1) | sed "s/^/$(date '+%F %T') /"
   n="$(queued)"; rc=$?
@@ -242,5 +258,5 @@ case "${1:-}" in
   run) shift; cmd_run "$@" ;;
   install) shift; cmd_install "$@" ;;
   uninstall) cmd_uninstall ;;
-  *) sed -n '2,18p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

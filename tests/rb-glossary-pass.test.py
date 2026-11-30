@@ -240,6 +240,7 @@ class NightGlossaryPure(unittest.TestCase):
 NIGHT = r'''
 out="$TMP/calls"; REPO="$TMP"; CLAUDE=fake_claude
 python3() { echo "python3 $*" >> "$out"; }
+night_news() { :; }   # tests/rb-news.test.py
 queued() { echo "$QUEUED"; }
 on_battery() { [ "${BATTERY:-0}" = 1 ]; }
 screen_locked() { return 1; }

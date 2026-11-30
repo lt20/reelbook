@@ -15,5 +15,6 @@ published [config.js](https://lt20.github.io/reelbook/config.js): that is where 
 are run without `--url` / `--key` (as text, the file is never run). The Settings page's
 « Already installed, sign in again » line carries them too.
 
-`rb.py` itself needs only the standard library. Updating later: `git pull` in `~/reelbook`
-(Windows: copy the skill folder again).
+`rb.py` itself needs only the standard library. Updating later: `python3 ~/reelbook/tools/rb.py update` shows what the
+newer version brings and asks before it runs `git pull` (`/reelbook` and the night run tell you when there is one;
+Windows: copy the skill folder again).
