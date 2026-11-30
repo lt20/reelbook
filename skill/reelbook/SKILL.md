@@ -168,8 +168,45 @@ languages: translate the English column).
   every call. Pause it, then seek as above.
 - Before capturing, hide the player chrome (controls, cards, end screen, title overlay) and wait out
   or skip any ad: a frame with an ad or a control bar is redone. Mouse parked in a corner.
-- Shorts are 9:16: use the two-halves + `vstack.py` route. A `/watch` video is 16:9: the full frame
-  is enough.
+- **Final frames: export them at full resolution** (YouTube only, never on another platform). The page
+  draws the paused video on a canvas and posts it to `tools/frames.py`, a receiver on `127.0.0.1` that
+  takes only its own random token, a `youtube.com` origin and a JPEG, never overwrites a file, and stops
+  by itself. A Short gives 1080×1920 frames instead of ~485 px screenshots, and no ad or control bar.
+  1. Start it in the background (Bash `run_in_background`), frames outside `img/` so they are not
+     published: `python3 tools/frames.py work/<slug>/frames`. Its first output line is
+     `{"url": "http://127.0.0.1:<port>/<token>/"}`: read that line, it is `<base>` below.
+  2. Paste this helper (after each page load), then `await __export('<base>', [18.8, 19.3, …])`:
+     ```js
+     window.__export = async (base, ts, prefix = 'f') => {
+       const pick = () => [...document.querySelectorAll('video')].find(v => { const r = v.getBoundingClientRect(); return r.width > 100 && r.bottom > 0 && r.top < innerHeight; });
+       const seek = t => new Promise(res => { const v = pick(); v.pause();
+         const to = setTimeout(() => res(v), 4000);
+         v.addEventListener('seeked', () => { clearTimeout(to); res(v); }, { once: true });
+         v.currentTime = t; });
+       const out = [];
+       for (const t of ts) {
+         const v = await seek(t); await new Promise(r => setTimeout(r, 150));
+         const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+         c.getContext('2d').drawImage(v, 0, 0);
+         let d; try { d = c.toDataURL('image/jpeg', 0.95); } catch (e) { out.push('REFUSED ' + e.name); break; }
+         const r = await fetch(base + prefix + t.toFixed(1).replace('.', '_') + '.jpg', { method: 'POST', body: d })
+           .then(r => r.status, e => 'ERR ' + e.message);
+         out.push(t + ':' + r); if (r !== 200) break;
+       }
+       return out.join(' ');
+     };
+     ```
+     Files land as `frames/f19_3.jpg` (time 19.3 s); a name already taken is refused (409): use
+     another `prefix`.
+  3. Crop each frame to the whole body with `crop.py` (a 3:4 band, `0 <y> 1080 1440 960`, suits a person
+     standing in a Short), then the mandatory check as for any photo.
+  4. Done: `fetch('<base>__done', {method: 'POST'})`. It also stops after 90 s without a frame, 60 frames
+     or 15 min; restart it for another batch, the token changes each time.
+  - **Any refusal** (`REFUSED`, `ERR`, a status other than 200, no URL line, the receiver will not start):
+    stop the receiver and go back to the screenshot route below, without retrying the export for this
+    video. Say which in the end-of-run report.
+- Screenshot route (fallback): Shorts are 9:16: use the two-halves + `vstack.py` route. A `/watch`
+  video is 16:9: the full frame is enough.
 - **Long video** (more than ~2 min, or chapters listed): never scout the whole video. Read the
   chapters / transcript, pick the passages that show an exercise, run passes A–C **only on those
   passages**, and build **one session** (section 3 bis): one exercise sheet per exercise, unless

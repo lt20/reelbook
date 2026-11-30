@@ -227,7 +227,8 @@ sends nothing until you store a topic in Vault.
 app/        the web app (index.html, config.js, sessions.js, manifest, service worker, vendored supabase-js)
 skill/      the Claude Code skill (reelbook/SKILL.md)
 templates/  sheet.html and exercise.html (one exercise of a session), the HTML the skill fills in
-tools/      rb.py (backend CLI), crop.py, vstack.py (Pillow), nightly.sh (overnight runs, macOS),
+tools/      rb.py (backend CLI), crop.py, vstack.py (Pillow), frames.py (YouTube frame receiver),
+            nightly.sh (overnight runs, macOS),
             import-legacy.py (one-off import of the author's first notebook)
 supabase/   schema.sql
 tests/      app tests (Node) and rb.py tests (Python), run by GitHub Actions
@@ -247,6 +248,13 @@ shell; sheets and photos need the network.
 - **The capture pipeline.** It drives Instagram, TikTok, YouTube and Facebook pages through a browser. A DOM change
   on their side, a login wall or a video element replaced mid-session will need a fix in
   `SKILL.md`. The skill already re-selects the live video and times out seeks for that reason.
+- **YouTube frames.** On YouTube only, the photos are exported from the video itself at full
+  resolution instead of screenshots: the page posts each paused frame to `tools/frames.py`, a small
+  receiver that listens on `127.0.0.1` for the length of the capture. It takes only its own random
+  token, a `youtube.com` origin and a JPEG, writes into the sheet's work folder, never overwrites a
+  file, and stops by itself (90 s without a frame, 60 frames or 15 min). Nothing leaves your computer.
+  If YouTube or Chrome refuses the export, Claude says so and falls back to screenshots, as on the
+  other platforms.
 - **Tab visibility.** Browsers do not decode video in background tabs. Claude asks you to bring
   the tab to the front; there is no way around it today.
 - **Frames are theirs.** Sheets reuse frames from someone else's video. Keep them for personal
