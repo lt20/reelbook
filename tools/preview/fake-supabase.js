@@ -18,6 +18,8 @@
 //   ?quota=full                     and a new link is refused: « quota: 10 links per day » (P0001, HTTP 400)
 //   ?confirm=off                    signUp gives a session at once (email confirmation off, today's hosted project)
 //   ?own                            nothing here: pick an own backend in the app; a code may be longer than 6 digits
+//   ?hosted                         P10 A: the server works for this account (user_metadata.reelbook_hosted_at): on the
+//                                   hosted backend (the preview's default) the app is in its hosted mode
 //   ?resend=soon|hour|offline       resend and resetPasswordForEmail answer that (L41); ?net=off: every auth call fails
 // Auth (L41), the answers measured on a real Auth (progress/2026-11-07-L41.md), by address (signUp, signIn):
 //   exists@…  HTTP 422 user_already_exists · oldexists@…  a user without identities · pending@…  sign-in: email_not_confirmed
@@ -42,6 +44,8 @@
   const U = {id: 'u1', email: 'demo@reelbook.test'};
   // ?cli: rb.py login has run (#welcome, L43); ?new: an account made a minute ago
   if (new URLSearchParams(location.search).has('cli')) U.user_metadata = {reelbook_cli_at: new Date().toISOString()};
+  // ?hosted (P10 A): the server worker has started for this account, as it writes it
+  if (new URLSearchParams(location.search).has('hosted')) U.user_metadata = {...(U.user_metadata || {}), reelbook_hosted_at: new Date().toISOString()};
   if (new URLSearchParams(location.search).has('new')) U.created_at = new Date(Date.now() - 60000).toISOString();
   const params = new URLSearchParams(location.search);
   // A session the fake gave survives a reload, as a real one (the resume of L41).

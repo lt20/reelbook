@@ -5,7 +5,7 @@
 // the column reads every failure as « other ».
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {app, ownUrl, ownKey} = require('./harness.cjs');
+const {app, hostedUrl, ownUrl, ownKey} = require('./harness.cjs');
 
 const signedIn = {remembered: {mode: 'own', url: ownUrl, key: ownKey}, sessions: {[ownUrl]: {id: 'u1', email: 'user@example.test'}}};
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -15,7 +15,8 @@ const fail = (id, reason, extra = {}) => req(id, 'error', {reason, note: 'detail
 const themes = [{id: 'strength', title: 'Strength', groups: [], builtin: true, position: 0}];
 const tables = requests => ({user_themes: themes, sheets: [{slug: 'curl', kind: 'sheet', theme: 'strength', group: 'Arms', title: 'Curl', summary: '', exercises: [], source: {}, added_at: '2026-10-01T00:00:00Z'}], sessions: [], notes: [], requests});
 const open = async (opts = {}) => { const page = await app({...signedIn, stored: {'rb.welcome.u1': '1'}, timerCap: 4000, ...opts}); await settle(); return page; };
-const hosted = s => s.replace("const OTW_MODE = 'computer'", "const OTW_MODE = 'hosted'");
+// P10 A: hosted processing is an account the server works for, on the hosted backend (it was a constant swapped in the source)
+const hosted = {remembered: {mode: 'hosted'}, sessions: {[hostedUrl]: {id: 'u1', email: 'user@example.test', user_metadata: {reelbook_hosted_at: '2026-11-10T08:00:00Z'}}}};
 const tap = async (page, id, sel, dataset = {}) => { await page.element(id).listeners.click({target: {closest: s => s === sel ? {dataset, disabled: false} : null}}); await settle(); };
 const openRowOf = async (page, id) => { await page.fire('otw-band'); await tap(page, 'queue', '[data-row]', {row: id}); return page.element('otw-row').innerHTML; };
 const rowOf = (page, id) => (page.element('queue').innerHTML.split('<button type="button" class="q qrow"').find(r => r.startsWith(` data-row="${id}"`)) || '');
@@ -60,7 +61,7 @@ test('R3: « I signed in, try again » puts it back in Not started: reason clear
 });
 
 test('R3: hosted, the toast says « Back in line »', async () => {
-  const page = await open({tables: tables([fail('a', 'signin_required')]), source: hosted});
+  const page = await open({tables: tables([fail('a', 'signin_required')]), ...hosted});
   await openRowOf(page, 'a'); await tap(page, 'otw-row', '[data-fixdone]');
   assert.equal(page.element('otw-said').textContent, 'Back in line');
 });
@@ -168,7 +169,7 @@ test('R3 (Codex): computer mode: a retry reason put back in the queue is Not sta
 });
 
 test('R3: hosted mode: the retries are « We\'re retrying », with no action and no red', async () => {
-  const page = await open({tables: tables([fail('f', 'fetch_blocked', {theme: 'strength'}), fail('p', 'processing_failed'), req('q', 'queued', {reason: 'daily_cap'})]), source: hosted});
+  const page = await open({tables: tables([fail('f', 'fetch_blocked', {theme: 'strength'}), fail('p', 'processing_failed'), req('q', 'queued', {reason: 'daily_cap'})]), ...hosted});
   assert.match(page.element('otw-band').innerHTML, /3 on the way<\/span><\/span>/);
   assert.doesNotMatch(page.element('otw-band').innerHTML, /needs you/);
   await page.fire('otw-band');

@@ -3983,12 +3983,42 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const REASONS = ['signin_required', 'quota', 'needs_computer', 'private', 'removed', 'restricted', 'not_video', 'fetch_blocked', 'processing_failed', 'daily_cap', 'other'];
   const UNREADABLE = new Set(['private', 'removed', 'restricted', 'not_video']), RETRYING = new Set(['fetch_blocked', 'processing_failed', 'daily_cap']);
   const reasonOf = d => REASONS.includes(d && d.reason) ? d.reason : 'other';
-  // The state shown (ST): with hosted processing (OTW_MODE), a failure that Reelbook tries again is « We're retrying »;
+  // P10 A: who turns the videos into sheets, per account (it was one constant, « computer », until slice 1 of
+  // docs/audit-design/P10-hosted.md). « hosted »: the app is on the hosted backend and the server works for this
+  // account, which it says with reelbook_hosted_at in the account's user_metadata (written by the server worker when it
+  // starts, as rb.py login writes reelbook_cli_at): read in the session's user, or in a getUser() read of the same
+  // account (wSync). Every other account, and every account of a self-hosted backend, is « computer ». Read at each
+  // use, so it follows the session: sign-in, sign-out, another account on this device, a refreshed user.
+  // The most recent of the two sources says it, both ways (the flag set, the flag removed: the server stopped for this
+  // account, and it is on its computer again). A getUser() read is newer than the session it was made with; a session
+  // that arrives after it is newer than the read, and ends it (otwSession).
+  let hostedRead = null, otwPainted = 'computer'; // {uid, at, token} of the last getUser(); the mode the queue was last drawn in
+  const otwMode = () => {
+    if (!user || !backend || backend.mode !== 'hosted') return 'computer';
+    const meta = user.user_metadata, read = hostedRead && hostedRead.uid === user.id ? hostedRead : null;
+    return (read ? read.at : meta && meta.reelbook_hosted_at) ? 'hosted' : 'computer';
+  };
+  // Every auth event ends the getUser() read: a refreshed token, a saved user, a sign-in, a sign-out, another account.
+  // One exception, the session the read was made with, given again: supabase-js says SIGNED_IN with its stored copy
+  // each time the tab comes back, and that copy is older than the read.
+  const otwSession = (ev, session) => {
+    const again = (ev === 'SIGNED_IN' || ev === 'INITIAL_SESSION') && session && session.access_token && hostedRead && session.access_token === hostedRead.token;
+    if (!again) hostedRead = null;
+  };
+  // The same account, another mode (its user refreshed with the flag): what is on screen follows, once.
+  const otwFollow = () => { if (user && otwMode() !== otwPainted) renderQueue(); };
+  // The state shown (ST): with hosted processing (otwMode), a failure that Reelbook tries again is « We're retrying »;
   // every other failure is « Needs you » (error). With the computer, a retry reason is in the queue again (rb.py puts it
   // back as queued: « Not started » is its status, never its reason); one still in error (an rb.py older than R3 kept
   // the reason of a retry it failed) is never picked again by `rb.py queue`, so it needs you: the « other » fix.
-  const qst = d => d.status === 'error' && OTW_MODE === 'hosted' && RETRYING.has(reasonOf(d)) ? 'retry' : d.status;
+  const qst = d => d.status === 'error' && otwMode() === 'hosted' && RETRYING.has(reasonOf(d)) ? 'retry' : d.status;
   const needsYou = d => qst(d) === 'error';
+  // A YouTube link with hosted processing: the server never takes it (server/worker.py COMPUTER_ONLY: YouTube refuses
+  // the server's address, decision 15 of P10-hosted.md). It stays « Not started » until the computer makes it; the
+  // row says so (Notion card of 30 Nov 2026). Its status is queued as any other: nothing is written for it.
+  const computerOnly = d => !!d && d.status === 'queued' && !isFix(d) && otwMode() === 'hosted' && videoOf(d.url).tag === 'YT';
+  const COMPUTER_ONLY_LINE = 'YouTube videos need your computer.';
+  const COMPUTER_STEPS = ['Set up your computer once: Settings, then Set up your computer.', 'Leave it on: it picks up your videos on its next run.'];
   // P8 R2: what a row calls a video, never its raw address: « @handle » when the address carries one (TikTok,
   // YouTube: /@name/…), else the kind of video of its platform. tag: the platform on its tile (IG, TT, YT, FB).
   const videoOf = url => {
@@ -4036,7 +4066,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const queueRow = d => {
     const v = videoOf(d.url), s = qst(d), pill = stPill(s);
     const id = esc(d.id), err = rowErr.get(String(d.id)), fix = isFix(d), where = fix ? esc(fixText(d)) : whereLine(d);
-    const why = s === 'error' || s === 'retry' ? reasonLine(d) : '';
+    const why = s === 'error' || s === 'retry' ? reasonLine(d) : computerOnly(d) ? COMPUTER_ONLY_LINE : '';
     const w = where ? `<small${fix ? ' class="fixnote"' : ''}>${where}</small>` : '';
     const e = err ? `<small class="qerr" role="alert">${esc(err)}</small>` : '';
     return `<button type="button" class="q qrow" data-row="${id}" aria-haspopup="dialog">${tile(d)}<span class="t"><span class="t1">${esc(fix ? `Fix requested · ${fixTitle(d)}` : v.name)}</span>${w}${why ? `<small class="why">${esc(why)}</small>` : ''}${e}</span><span class="side">${pill}</span></button>`;
@@ -4062,9 +4092,8 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   // The sheet's sections, in this order. Ready: a request done in the last 72 h whose sheet (or session) exists and
   // is not opened yet on this device (rb.seen, as « New »).
   const OTW_SECTIONS = [['error', 'Needs you'], ['retry', "We're retrying"], ['processing', 'Being made'], ['queued', 'Not started']];
-  // The one line that names who turns the videos into sheets, picked by one mode setting. « computer » is the only
-  // mode for now; the hosted wording waits for hosted processing.
-  const OTW_MODE = 'computer', OTW_MODE_LINE = {computer: 'Your computer picks these up on its next run.', hosted: 'Reelbook is preparing these.'};
+  // The one line that names who turns the videos into sheets, picked by the account's mode (otwMode, P10 A).
+  const OTW_MODE_LINE = {computer: 'Your computer picks these up on its next run.', hosted: 'Reelbook is preparing these.'};
   const readyNow = () => {
     const seen = new Set(seenKeys()), out = [], keys = new Set();
     for (const d of readyRows) {
@@ -4091,7 +4120,8 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       const g = rows.filter(d => qst(d) === st && (st === 'error' || !isFix(d))); return g.length ? secHead(label, g.length, st === 'error') + g.map(queueRow).join('') : '';
     }).join('') + (fixes.length ? secHead('Fixes requested', fixes.length) + fixes.map(queueRow).join('') : '') + (ready.length ? secHead('Ready', ready.length) + ready.map(readyRow).join('') : '')
       + (rows.length || ready.length ? '' : '<p class="otw-none">Nothing on the way. Tap + to add a video.</p>');
-    $('otw-mode').textContent = OTW_MODE_LINE[OTW_MODE];
+    otwPainted = otwMode();
+    $('otw-mode').textContent = OTW_MODE_LINE[otwPainted];
     paintRow(); renderGhosts(); renderBand(); renderFirstSteps();
     const fx = new Set(rows.filter(isFix).map(d => String(d.slug || ''))), fxSig = [...fx].sort().join('|');
     // R20: the sheet cards shown (a notebook's, the home page's New and To try, a search) say « Fix requested » while
@@ -4146,6 +4176,14 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     const c = $('first-steps'), on = !!user && !currentTheme && !loading && !loadError && !sheets.length && !v2Sessions.length && queueRows.length > 0;
     c.hidden = !on; if (!on) { c.innerHTML = ''; return; }
     const ck = `<span class="ck y" aria-hidden="true">${qic('check', 16, 3)}</span>`;
+    // P10 A: for a hosted account the server builds the sheets: no computer step, so no « 2 of 3 » either (the two
+    // steps done stay; nothing is written in their place in this lot)
+    if (otwMode() === 'hosted') {
+      c.innerHTML = `<div class="cl-h"><h2 id="first-h">Get your first sheet</h2></div><ol>
+      <li>${ck}<div><div class="t1">Account</div></div></li>
+      <li>${ck}<div><div class="t1">${plural(queueRows.length, 'video')} sent</div></div></li></ol>`;
+      return;
+    }
     c.innerHTML = `<div class="cl-h"><h2 id="first-h">Get your first sheet</h2><span class="meta">2 of 3 done</span></div><ol>
       <li>${ck}<div><div class="t1">Account</div></div></li>
       <li>${ck}<div><div class="t1">${plural(queueRows.length, 'video')} sent</div></div></li>
@@ -4166,10 +4204,14 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     return `<div class="rd-h">${tile(d)}<div class="rd-t"><h2 id="otw-rh">${esc(name)}</h2>${where ? `<p>${where}</p>` : ''}</div>${stPill(qst(d))}</div>`;
   };
   const rowMsg = () => rowView.msg ? `<p class="rd-msg${rowView.bad ? ' bad' : ''}" role="status">${esc(rowView.msg)}</p>` : '';
+  // A computerOnly row's detail: the needs_computer fix's title and steps, with no action button (it is in line
+  // already: « Do it on my computer » would only put it back where it is). Open, Move and Remove stay.
+  const computerHtml = () => `<p class="rd-why"><b>Make it on your computer.</b> ${esc(COMPUTER_ONLY_LINE)} Reelbook's server can't open them.</p>`
+    + `<ol class="fx-steps">${COMPUTER_STEPS.map((t, i) => `<li><span class="k" aria-hidden="true">${i + 1}</span><span>${esc(t)}</span></li>`).join('')}</ol>`;
   const rowHtml = d => {
     const t = d.theme && themeById.get(d.theme), href = webHref(d.url);
     return `${rowHead(d)}
-      <p class="rd-why">${(isFix(d) ? FIX_WHY : ROW_WHY)[qst(d)] || (isFix(d) ? FIX_WHY : ROW_WHY).queued}</p>
+      ${computerOnly(d) ? computerHtml() : `<p class="rd-why">${(isFix(d) ? FIX_WHY : ROW_WHY)[qst(d)] || (isFix(d) ? FIX_WHY : ROW_WHY).queued}</p>`}
       <div class="mlist">${href ? `<a class="mi" href="${esc(href)}" target="_blank" rel="noopener">${qic('open', 22, 2)}<span>Open the video</span></a>` : ''}`
       + (d.status === 'queued' && !isFix(d) ? `<button type="button" class="mi" data-move${moveBusy(d.id) ? ' disabled aria-disabled="true"' : ''}>${qic('move', 22, 2)}<span>${moveBusy(d.id) ? 'Moving…' : 'Move to notebook'}</span><span class="v">${t ? esc(t.title) : 'Auto'}</span></button>` : '')
       + `<button type="button" class="mi red" data-rdel${moveBusy(d.id) ? ' disabled aria-disabled="true"' : ''}>${qic('trash', 22, 2)}<span>Remove</span></button></div>` // Codex pass 3: not while a Move is on its way
@@ -4188,7 +4230,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       ? {title: 'Wait for tomorrow', why: 'Your account reached its daily limit on this backend.', steps: ['The count starts again at midnight UTC.', 'For a higher limit, ask whoever runs this backend.', 'Then come back here and tap the button below.'], act: 'Try again'}
       : {title: 'Make room for new sheets', why: 'Your account reached its limit on this backend.', steps: ['Open a sheet you no longer need.', 'Tap ⋯, then Delete sheet.', back], act: 'I made room, try again'};
     if (r === 'needs_computer') return {title: 'Make it on your computer', why: 'Reelbook could not open this video. Your computer can, in Chrome.',
-      steps: ['Set up your computer once: Settings, then Set up your computer.', 'Leave it on: it picks up your videos on its next run.', back], act: 'Do it on my computer'};
+      steps: [...COMPUTER_STEPS, back], act: 'Do it on my computer'};
     const why = errText(d).split('\n')[0].trim();
     return {title: 'This video could not be made', why: why || 'Something went wrong while making its sheet.', steps: [], act: 'Try again', report: true};
   };
@@ -4528,7 +4570,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       if (Array.isArray(data) && !data.length) { refreshQueue(); renderQueue(); return; }
       queueGen++;
       const d = queueRows.find(x => String(x.id) === id); if (d) Object.assign(d, patch);
-      otwSaid(OTW_MODE === 'computer' ? 'Back in line · your computer tries it on its next run' : 'Back in line');
+      otwSaid(otwMode() === 'computer' ? 'Back in line · your computer tries it on its next run' : 'Back in line');
     } catch (e) {
       if (epoch !== queueEpoch) return;
       retrying.delete(id);
@@ -5474,7 +5516,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     location.hash = p.kind === 'session' ? RS.sessionHref(p.s.slug) : p.e.slug;
   };
   // ---------- P8 R9: Settings › Reelbook and the one-time card under Session done ----------
-  // Who turns the videos into sheets: R1's OTW_MODE (« computer » for every account today, P8 decision 7). The card is
+  // Who turns the videos into sheets: otwMode (P10 A: per account; « computer » without the server's flag). The card is
   // « Star on GitHub » with a computer, « Share Reelbook » with hosted processing.
   const REPO = String(CFG.repo || 'https://github.com/lt20/reelbook').replace(/\/+$/, '');
   // « Share Reelbook »: the landing with R8's athlete line (app/landing.js, h1), never anything of the account.
@@ -5500,7 +5542,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     const n = (Number(was) || 0) + 1;
     if (n < STAR_AT) { ls.set(k, String(n)); return null; }
     ls.set(k, 'done');
-    return OTW_MODE === 'computer' ? 'star' : 'share';
+    return otwMode() === 'computer' ? 'star' : 'share';
   };
   const R9_IC = d => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${d}</svg>`;
   const STAR_IC = R9_IC('<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/>');
@@ -6962,6 +7004,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     const u = r && !r.error && r.data && r.data.user;
     if (!u || c !== sb || !user || user.id !== uid || u.id !== uid) return; // offline, or another account since: what is known stays
     wCli = {uid, at: (u.user_metadata && u.user_metadata.reelbook_cli_at) || null};
+    hostedRead = {uid, at: (u.user_metadata && u.user_metadata.reelbook_hosted_at) || null, token: authNow && authNow.client === c ? authNow.token : null}; otwFollow(); // P10 A
     if (!$('welcome').hidden) paintWelcome();
   };
   const renderWelcome = () => { paintWelcome(); setTimeout(wSync, 0); };
@@ -8250,13 +8293,14 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
         if (client !== sb) return;
         const flowOver = sessionArrived(ev, session ? session.user : null);
         authNow = session && session.access_token ? {client, token: session.access_token, exp: Number(session.expires_at) || 0} : null;
+        otwSession(ev, session); // P10 A: this session is newer than a getUser() read made before it
         const next = session ? session.user : null;
         if (peeked && user) {
           const kept = storedUser();
           // No session but still stored: the auth server is out of reach (offline). The cached view stays; a later
           // TOKEN_REFRESHED or SIGNED_IN of the same user loads the fresh catalogue.
           if (!next && kept && kept.id === user.id) return;
-          if (next && next.id === user.id) { peeked = false; user = next; setTimeout(() => { if (client === sb && user) reload({shown: true}); }, 0); return; }
+          if (next && next.id === user.id) { peeked = false; user = next; otwFollow(); setTimeout(() => { if (client === sb && user) reload({shown: true}); }, 0); return; }
           peeked = false; // another user, or a session removed (revoked): handled as a change below
         }
         const changed = (next && next.id) !== (user && user.id);
@@ -8264,6 +8308,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
         user = next;
         if (changed) { recvDrop(); kindDrop(); glDrop(); resetQueue(); sheets = []; bySlug = new Map(); setSessions([]); copyingSlugs = new Set(); sessionsOk = true; v1Hidden = 0; notesIndex = new Set(); noteBodies = new Map(); noteEdits.clear(); practiceOk = false; lastDone = new Map(); levels = new Map(); levelsOk = false; tech = null; practiceGen++; pageLog = null; ended = null; storyReset(); signed.clear(); cache.clear(); loadError = ''; }
         if (changed || ev === 'INITIAL_SESSION' || ev === 'PASSWORD_RECOVERY' || flowOver) route();
+        if (!changed) otwFollow(); // P10 A: the same account, refreshed with (or without) the server's flag
         if (changed && user) setTimeout(() => { if (client === sb && user) reload(); }, 0);
       });
       authSubscription = data.subscription;

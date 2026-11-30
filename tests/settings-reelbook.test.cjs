@@ -3,7 +3,7 @@
 // under Session done (docs/audit-design/lots/R9.md).
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {app, html, ownUrl, ownKey} = require('./harness.cjs');
+const {app, html, hostedUrl, ownUrl, ownKey} = require('./harness.cjs');
 
 const REPO = 'https://github.com/lt20/reelbook';
 const LANDING = 'https://lt20.github.io/reelbook/?r=app'; // P8 R13
@@ -226,7 +226,8 @@ test('Star card — never in the player, nor after a single sheet played', async
 test('Star card — hosted processing: « Know someone who saves workout reels? » with « Share Reelbook »', async () => {
   const shared = [];
   const page = await open('#', {stored: {'rb.star.alice': '1'}, nav: {share: async d => { shared.push({...d}); }},
-    source: s => { assert.ok(s.includes("const OTW_MODE = 'computer',")); return s.replace("const OTW_MODE = 'computer',", "const OTW_MODE = 'hosted',"); }});
+    // P10 A: an account the server works for, on the hosted backend (it was a constant swapped in the source)
+    remembered: {mode: 'hosted'}, sessions: {[hostedUrl]: {id: 'alice', email: 'alice@example.test', user_metadata: {reelbook_hosted_at: '2026-11-10T08:00:00Z'}}}});
   const c = card(await finish(page));
   assert.match(c, /Know someone who saves workout reels\?/);
   assert.match(c, /<button type="button" class="btn ghost" id="end-share">[\s\S]*Share Reelbook<\/button>/);
