@@ -8,7 +8,9 @@ const path = require('node:path');
 
 const sql = fs.readFileSync(path.join(__dirname, '../supabase/schema.sql'), 'utf8');
 const start = sql.indexOf('-- P10 slice 2 — the server\'s access');
-const section = sql.slice(start);
+// the section ends where the next one starts (P10 S1b, the glossary write: tests/glossary-schema.test.cjs)
+const next = sql.indexOf('-- P10 slice 2 — the glossary write in one piece');
+const section = sql.slice(start, next > start ? next : undefined);
 const code = section.split('\n').map(l => l.replace(/--.*$/, '')).join('\n');   // statements, comments out
 const flat = code.replace(/\s+/g, ' ');
 const fn = name => {   // one function, from its create to its closing $$;
@@ -40,7 +42,7 @@ const APP = {my_processing: '', send_feedback: 'text, text, jsonb'};
 const ALL = {...WORKER, ...INTERNAL, ...APP};
 const TABLES = ['worker_settings', 'worker_keys', 'request_claims', 'processing_ledger', 'feedback', 'worker_slugs'];
 
-test('the section is the last of the file, after the glossary, and says what happens to current accounts', () => {
+test('the section comes after the glossary (only S1b\'s follows it), and says what happens to current accounts', () => {
   assert.ok(start > sql.indexOf('-- Glossary (P11 G1)'));
   assert.ok(start > sql.indexOf('create table if not exists public.glossary_passes'));
   const head = section.slice(0, section.indexOf('alter table'));

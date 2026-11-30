@@ -1570,6 +1570,54 @@ grant execute on function public.join_waitlist(text, text, text, boolean, text, 
 -- A backend without it keeps working: the app shows no glossary and no error, `rb.py glossary get` prints an empty one.
 -- ---------------------------------------------------------------------------
 
+-- The glossary's key (P10 S1b, made before the table's index uses it). An entry's identity is rb.py's _glossary_key:
+-- term and sense trimmed, case ignored.
+-- The key is Python's whatever the database's collation (Codex 3228, 2938 on #161: under "C", lower() leaves « É » or
+-- « Č » as they are): the whitespace of Python's strip() trimmed (p10_gl_clean), then the lower case of ICU's root
+-- locale (collation « und-x-icu », made by initdb in every PostgreSQL built with ICU, as the hosted one; checked on a
+-- standard PostgreSQL 15.18 and on the bench's 19, both under a "C" database), which is Python's str.lower() (final
+-- « Σ » and « İ » included). Fallback, for a server built without ICU only: lower() under the database's collation
+-- after the accented capitals of French and its neighbours, with a warning (other capitals, « Č »…, then compare as
+-- written under "C"; once ICU is there, re-run this file, then `reindex index public.glossary_words_one_entry_key`).
+
+-- A string trimmed of its whitespace (Python's strip(): str.isspace, the no-break spaces of French text included),
+-- null when nothing is left (rb.py: (v or "").strip() or None).
+create or replace function public.p10_gl_clean(x text) returns text
+language sql immutable security definer set search_path = '' as $$
+  select nullif(regexp_replace(coalesce(x, ''),
+           '^[\s\u001c-\u001f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\s\u001c-\u001f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$',
+           '', 'g'), '')
+$$;
+
+-- Lower case by Unicode's rules, whatever the database's collation (see above).
+do $$
+begin
+  if exists (select 1 from pg_catalog.pg_collation where collname = 'und-x-icu' and collprovider = 'i') then
+    execute $f$create or replace function public.p10_gl_lower(x text) returns text
+      language sql immutable security definer set search_path = '' as $b$ select lower(x collate pg_catalog."und-x-icu") $b$ $f$;
+  else
+    execute $f$create or replace function public.p10_gl_lower(x text) returns text
+      language sql immutable security definer set search_path = '' as $b$
+      select lower(translate(x, 'ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÑÒÓÔÕÖØŒÙÚÛÜÝŸ', 'àáâãäåæçèéêëìíîïñòóôõöøœùúûüýÿ')) $b$ $f$;
+    raise warning 'reelbook: this PostgreSQL has no ICU collation (und-x-icu): the glossary compares words with lower() under the database''s collation, accented capitals of French only';
+  end if;
+end $$;
+
+-- An entry's term or sense as rb.py's _glossary_key compares it: trimmed, in lower case ('' for none).
+create or replace function public.p10_gl_key(x text) returns text
+language sql immutable security definer set search_path = '' as $$
+  select public.p10_gl_lower(coalesce(public.p10_gl_clean(x), ''))
+$$;
+
+-- Run by the index below on every write of glossary_words, so by the roles that write the table (an older `rb.py`
+-- writes it itself); pure functions, nothing else in them.
+revoke execute on function public.p10_gl_clean(text) from public, anon;
+revoke execute on function public.p10_gl_lower(text) from public, anon;
+revoke execute on function public.p10_gl_key(text) from public, anon;
+grant execute on function public.p10_gl_clean(text) to authenticated, service_role;
+grant execute on function public.p10_gl_lower(text) to authenticated, service_role;
+grant execute on function public.p10_gl_key(text) to authenticated, service_role;
+
 create table if not exists public.glossary_words (
   id         uuid primary key default gen_random_uuid(),
   user_id    uuid not null default auth.uid() references auth.users (id) on delete cascade,
@@ -1590,12 +1638,31 @@ create table if not exists public.glossary_words (
 );
 
 -- One entry per word and sense in a notebook, the term and the sense whatever their case: the identity `rb.py` gives
--- an entry (_glossary_key ignores the case of both), so two `glossary put` at once cannot insert « le kite » and
--- « Le Kite » as two rows for one word (the second is refused, 23505, and `rb.py` merges into the first).
--- The first version of this index (glossary_words_one_entry) compared the sense as written: it is dropped once the
--- new one exists, so a backend that had it is never without the rule, and a re-run rebuilds nothing.
-create unique index if not exists glossary_words_one_entry_ci
-  on public.glossary_words (user_id, theme, lower(term), lower(coalesce(sense, '')));
+-- an entry (_glossary_key: both trimmed, case ignored), so two `glossary put` at once cannot insert « le kite » and
+-- « Le Kite » as two rows for one word (the second is refused, 23505, and `rb.py` merges into the first). The key:
+-- public.p10_gl_key, Python's whatever the database's collation (see just before the table).
+-- The earlier versions of this index compared the sense as written (glossary_words_one_entry), then term and sense
+-- with lower() under the database's collation (glossary_words_one_entry_ci): each is dropped once the new one exists,
+-- so a backend that had one is never without the rule, and a re-run rebuilds nothing. Two rows the new key finds
+-- equal (written before it, under "C"): the new index is not made and the previous one stays, with a warning (merge
+-- the two entries, then re-run this file).
+do $$
+begin
+  if to_regclass('public.glossary_words_one_entry_key') is null then
+    begin
+      create unique index glossary_words_one_entry_key
+        on public.glossary_words (user_id, theme, public.p10_gl_key(term), public.p10_gl_key(sense));
+    exception when unique_violation then
+      raise warning 'reelbook: two glossary entries of a notebook are one word once trimmed and in lower case (Unicode): glossary_words_one_entry_key not made, the previous index kept; merge them, then re-run this file';
+    end;
+  end if;
+  if to_regclass('public.glossary_words_one_entry_key') is not null then
+    drop index if exists public.glossary_words_one_entry_ci;
+  else
+    create unique index if not exists glossary_words_one_entry_ci
+      on public.glossary_words (user_id, theme, lower(term), lower(coalesce(sense, '')));
+  end if;
+end $$;
 drop index if exists public.glossary_words_one_entry;
 
 drop trigger if exists glossary_words_touch on public.glossary_words;
@@ -1797,6 +1864,12 @@ create table if not exists public.processing_ledger (
 );
 alter table public.processing_ledger add column if not exists cost_reported boolean not null default false;
 alter table public.processing_ledger add column if not exists answer jsonb;
+-- P10 S1b (Codex passes 1 and 2 on #161): a published attempt's sheets, each with its identity and the version it
+-- published ({slug: {"id", "updated_at"}}), and their notebooks (worker_glossary_put writes on them only), and on a
+-- glossary row the video attempt it was for (a glossary row is never an attempt: p10_pair, p10_to_computer).
+alter table public.processing_ledger add column if not exists wrote_sheets jsonb;
+alter table public.processing_ledger add column if not exists wrote_themes text[];
+alter table public.processing_ledger add column if not exists glossary_of uuid;
 create index if not exists processing_ledger_at_idx on public.processing_ledger (at);
 create index if not exists processing_ledger_user_idx on public.processing_ledger (user_id, at);
 alter table public.processing_ledger enable row level security;
@@ -1955,7 +2028,8 @@ $$;
 create or replace function public.p10_pair(p_request uuid, p_attempt uuid) returns boolean
 language sql stable security definer set search_path = '' as $$
   select exists (select 1 from public.request_claims k where k.attempt = p_attempt and k.request_id = p_request)
-      or exists (select 1 from public.processing_ledger l where l.attempt = p_attempt and l.request_id = p_request)
+      or exists (select 1 from public.processing_ledger l where l.attempt = p_attempt and l.request_id = p_request
+                 and l.glossary_of is null)   -- a glossary row (S1b) is not an attempt of the request (Codex 3235 on #161)
 $$;
 
 -- The page a « Redo » is about (the request's note starts with « Redo: », its slug names the page: a sheet's slug, or
@@ -2145,7 +2219,8 @@ $$;
 create or replace function public.p10_to_computer(rid uuid) returns boolean
 language sql stable security definer set search_path = '' as $$
   select coalesce((select l.outcome = 'failed' and l.reason = 'needs_computer' from public.processing_ledger l
-                   where l.request_id = rid order by l.at desc, l.attempt limit 1), false)
+                   where l.request_id = rid and l.glossary_of is null   -- the video's, not a glossary row (Codex 3267 on #161)
+                   order by l.at desc, l.attempt limit 1), false)
 $$;
 
 -- The next link: p_attempt is the worker's own id for this try (a new uuid each time), p_lease_s the lease (30 s to
@@ -2444,6 +2519,7 @@ declare c public.request_claims; r public.requests; o record; sh jsonb; ses json
   themes text[]; counted boolean; main text; msg text; thumb text; n_new int; n int; v_redo text; v_ans jsonb;
   v_ro text[]; v_decl text[]; v_e jsonb; sh2 jsonb := '[]'; v_prev public.sheets; v_old text[]; v_new text[]; v_thumb text;
   v_mine text;   -- a card of this attempt: img/<attempt uuid>-<file>
+  v_wrote jsonb;   -- the sheets written: {slug: {id, updated_at}} (S1b)
   v_img text := '(^|[^A-Za-z0-9_.-])img/(?!' || p_attempt::text || '-)';
 begin
   perform public.p10_worker_kid();
@@ -2619,9 +2695,18 @@ begin
   update public.requests q set status = 'done', slug = main, processed_at = now() where q.id = p_request;
   update public.request_claims k set lease_until = null where k.request_id = p_request;
   perform public.p10_ledger(p_attempt, c.user_id, p_request, 'published', null, counted, p_cost, v_redo);
+  -- the sheets this publish wrote, each with its identity and its version, and their notebooks: the only ones its
+  -- glossary pass may write on (S1b, Codex 3259, 3002 on #161); the versions go back to the worker (sheets), which
+  -- sends them in its pass's "checked" (Codex 3023 on #161)
+  v_wrote := (select coalesce(jsonb_object_agg(s.slug, jsonb_build_object('id', s.id, 'updated_at', s.updated_at)), '{}')
+                from public.sheets s where s.user_id = c.user_id and s.slug = any (slugs));
   v_ans := jsonb_build_object('ok', true, 'outcome', 'published', 'counted', counted, 'slug', main,
-                              'used', public.p10_used(c.user_id), 'limit', public.p10_limit(c.user_id));
-  update public.processing_ledger l set answer = v_ans where l.attempt = p_attempt;
+                              'used', public.p10_used(c.user_id), 'limit', public.p10_limit(c.user_id),
+                              'sheets', (select coalesce(jsonb_agg(jsonb_build_object('slug', x.key, 'updated_at', x.value->'updated_at')
+                                                                   order by x.key), '[]') from jsonb_each(v_wrote) x));
+  update public.processing_ledger l set answer = v_ans, wrote_sheets = v_wrote,
+      wrote_themes = array(select distinct e->>'theme' from jsonb_array_elements(sh) e order by 1)
+    where l.attempt = p_attempt;
   return v_ans;
 end $$;
 
@@ -2870,4 +2955,536 @@ begin
     with check (bucket_id = 'sheets' and public.worker_may_write(name))$p$;
   execute $p$create policy "worker sheet files update" on storage.objects for update to reelbook_worker
     using (bucket_id = 'sheets' and public.worker_may_write(name)) with check (bucket_id = 'sheets' and public.worker_may_write(name))$p$;
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- P10 slice 2 — the glossary write in one piece (lot S1b; decision 22, P11's debt « two engines run the pass at
+-- once »; decision 28 for the server). `rb.py glossary put` checked a sheet's version, then wrote the entries, the
+-- reconciliation and the record of the pass in separate requests: two passes that overlap on one sheet, with a
+-- republication between them, could leave one word listed for a sheet that no longer holds it (or one missing) on a
+-- sheet marked read. Here the whole write is one transaction, under one lock per notebook of an account:
+--   glossary_put(theme, doc)  the account's own (authenticated): what `rb.py glossary put` sends once its own checks
+--                             passed (the quotes against the sheets' text need the HTML parser: they stay in rb.py);
+--   worker_glossary_put       the hosted worker's (reelbook_worker only), after worker_publish of the same attempt, on
+--                             the sheets that publish wrote, its cost in the ledger (kind glossary).
+-- doc: {"notebook"?, "terms": [entries as the pass writes them], "passed"?: [{"slug", "updated_at"} | "<slug>"],
+-- "checked"?: [{"slug", "updated_at"}] (the text each sheet's quotes were checked on), "replace"?: true (glossary_put
+-- only: `--replace`)}. Every rule of `rb.py glossary put` (docs/audit-design/
+-- P11-glossary.md › Data contract), checked on the sheets locked for share (a publish of one of them waits for this
+-- transaction, or this one sees the new version):
+--   - a sheet of "passed" whose updated_at is later than the date given is stale: none of the file's items for it is
+--     written, it is not reconciled, it is not recorded as read (the next pass reads its new text); an entry whose every
+--     item was for stale sheets is skipped; a sheet of "checked" whose updated_at is later than the date given is
+--     stale the same way; a photo of a stale sheet is never written; any other photo is a file of its sheet's
+--     published version (its html or its card), else bad_doc;
+--   - an entry that exists (same term and sense, trimmed, case ignored: glossary_words_one_entry_key) is merged
+--     (forms, then sheets by slug), or overwritten with replace (what it holds for a stale sheet, items and photo,
+--     stays); a new one is inserted; none is deleted;
+--     every quote of a merged or kept item must hold one of the entry's forms;
+--   - the fresh sheets of "passed" are reconciled (an entry the file does not give for one of them loses that item) and
+--     recorded in glossary_passes with the date given (a row never moves back to an earlier date).
+-- Anything wrong: {ok: false, error, problems}, nothing written. Otherwise {ok: true, inserted, updated, unchanged,
+-- skipped, removed, stale: [slugs], recorded, kept}.
+-- worker_glossary_put is bound to its attempt, not to a live lease: worker_publish ends the lease and closes the request
+-- (nothing is settled after a publish). It writes only when that attempt published (its ledger row), less than 30
+-- minutes ago, the request is still done, still the account's and still that attempt's claim (else lease_lost), and only
+-- on the sheets that publish wrote, by identity, and in their notebooks (processing_ledger.wrote_sheets, wrote_themes,
+-- kept by worker_publish, which answers the sheets' versions in `sheets`). Its doc must give in "checked" the version
+-- of the text it read for every sheet it names (else bad_doc). A notebook the publish did not write in is refused with
+-- no cost kept. One answer per attempt and notebook: its ledger row (kind glossary, glossary_of the attempt, never
+-- counted as a video, in the month's spend), replayed as it was (only that row: never another under the same id), the
+-- same call sent at once waiting for the first; a late cost is taken once. A pass refused for its file (bad_doc,
+-- bad_merge: too large, or wrong) keeps nothing: the worker sends it corrected for the same attempt, and that one is
+-- read (Codex 3373 on #161). A pass that misses its window leaves its sheets to read (no glossary_passes row): the
+-- computer's nightly pass catches up.
+-- Added after P10 slice 2: re-run this whole file to create it (idempotent, additive: nothing else changes).
+-- Current accounts: nothing changes; `rb.py glossary put` uses glossary_put once it exists, its old requests before.
+-- ---------------------------------------------------------------------------
+
+-- Whitespace collapsed, case ignored: rb.py's _squash, how a quote and a form are compared, whatever the database's
+-- collation (Codex 2926, 2938 on #161): Python's whitespace (str.isspace, the no-break spaces of French text included),
+-- then the lower case of p10_gl_lower (ICU's, as Python's str.lower(): see glossary_words_one_entry_key).
+create or replace function public.p10_gl_squash(x text) returns text
+language sql immutable security definer set search_path = '' as $$
+  select public.p10_gl_lower(btrim(regexp_replace(coalesce(x, ''),
+           '[\s\u001c-\u001f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+', ' ', 'g')))
+$$;
+
+-- The items of `sheets` of an entry, then the new ones: one item per slug, a later one replaces an earlier one in
+-- place (rb.py's _glossary_merge and _glossary_row); an item that is not an object is dropped. In one pass, grouped
+-- by slug (Codex attention on run.mjs:1386, #161: a word on many sheets no longer rescans the list for each item).
+create or replace function public.p10_gl_items(p_old jsonb, p_new jsonb) returns jsonb
+language sql immutable security definer set search_path = '' as $$
+  select coalesce(jsonb_agg(z.v order by z.o), '[]') from (
+    select min(t.o) o, (array_agg(t.x order by t.o desc))[1] v
+      from jsonb_array_elements((case when jsonb_typeof(p_old) = 'array' then p_old else '[]' end)
+                                || (case when jsonb_typeof(p_new) = 'array' then p_new else '[]' end)) with ordinality t(x, o)
+     where jsonb_typeof(t.x) = 'object'
+     group by t.x->>'slug') z
+$$;
+
+-- The write itself, for the account uid. p_allowed: null (the account's own: any sheet of the notebook), or the only
+-- sheets the doc may name, {slug: {"id", …}} (the worker's: the sheets its publish wrote, each by its identity, so a
+-- sheet deleted then made again under the same slug is not one of them: Codex 3002 on #161); then "checked" is required
+-- for every sheet the doc names (Codex 3023 on #161).
+create or replace function public.p10_gl_write(uid uuid, p_theme text, p_doc jsonb, p_allowed jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare
+  probs text[] := '{}'; v_terms jsonb; v_passed jsonb; v_replace boolean;
+  e jsonb; it jsonb; f jsonb; s record; w public.glossary_words; i int := -1; j int;
+  v_lbl text; v_term text; v_sense text; v_items jsonb; v_photo jsonb; v_slug text; v_at text; v_t timestamptz; v_k text;
+  v_named text[] := '{}'; v_dates jsonb := '{}'; v_given jsonb := '{}'; v_dups jsonb;
+  v_stale text[] := '{}'; v_fresh text[] := '{}'; v_by_key jsonb := '{}'; v_rows jsonb[] := '{}';
+  v_forms jsonb; v_seen text[]; v_sheets jsonb; v_n int; v_mine text[];
+  v_checked jsonb; v_drop text[] := '{}'; v_ph jsonb; v_kept jsonb; v_pics jsonb := '{}'; v_row jsonb; v_q text; v_fsq text[];
+  n_ins int := 0; n_upd int := 0; n_same int := 0; n_skip int := 0; n_rm int := 0; n_rec int := 0; n_kept int := 0;
+  v_date_re text := '^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d{1,6})?(Z|[+-]\d\d:?\d\d)$';
+  v_shape text := 'passed must be a list of {"slug": "…", "updated_at": "…"} (or of sheet slugs)';
+begin
+  if uid is null then raise exception using errcode = '42501', message = 'glossary: no account'; end if;
+  if not exists (select 1 from public.user_themes t where t.user_id = uid and t.id = p_theme) then
+    return jsonb_build_object('ok', false, 'error', 'no_notebook',
+      'problems', jsonb_build_array(format('''%s'' is not one of this account''s notebooks', p_theme)));
+  end if;
+  if jsonb_typeof(p_doc) is distinct from 'object' or jsonb_typeof(p_doc->'terms') is distinct from 'array' then
+    return jsonb_build_object('ok', false, 'error', 'bad_doc',
+      'problems', jsonb_build_array('expected the output of a glossary pass: {"notebook", "terms": [...]}'));
+  end if;
+  v_terms := p_doc->'terms'; v_passed := p_doc->'passed'; v_checked := p_doc->'checked';
+  v_replace := coalesce(p_doc->'replace' = 'true'::jsonb, false);
+  -- 10 000 entries at most (Codex 2979 on #161: a file the old rb.py took, 2 000 entries and more, still goes through)
+  if jsonb_array_length(v_terms) > 10000 or octet_length(p_doc::text) > 16000000 then
+    return jsonb_build_object('ok', false, 'error', 'bad_doc', 'problems', jsonb_build_array(format(
+      'the file is too large: %s entries, %s MB (10 000 entries and 16 MB at most in one put). `rb.py glossary put` '
+      'splits it itself, with or without --replace. By hand: each part holds whole groups, an entry with all its items '
+      'and its photo, and every sheet that part names (in "passed", an item or a photo) with every entry that names it; '
+      'never one entry in two parts (with --replace, the second part would take off the first part''s sheets). The '
+      'hosted worker: one pass per attempt and notebook, so send a smaller pass for the same attempt',
+      jsonb_array_length(v_terms), round(octet_length(p_doc::text) / 1e6, 1))));
+  end if;
+  if coalesce(jsonb_typeof(p_doc->'notebook'), 'null') <> 'null' and p_doc->>'notebook' is distinct from p_theme then
+    probs := probs || format('the file is the glossary of notebook ''%s'', not of ''%s''', p_doc->>'notebook', p_theme);
+  end if;
+
+  -- One writer per notebook of an account at a time (the computer and the server), then the sheets the doc names,
+  -- locked for share: their version cannot change before this transaction ends.
+  perform pg_advisory_xact_lock(hashtext('reelbook glossary'), hashtext(uid::text || '/' || p_theme));
+  select coalesce(array_agg(distinct n.x), '{}') into v_named from (
+    select jsonb_array_elements(case when jsonb_typeof(t->'sheets') = 'array' then t->'sheets' else '[]' end)->>'slug' x
+      from jsonb_array_elements(v_terms) t where jsonb_typeof(t) = 'object'
+    union all select t->'photo'->>'slug' from jsonb_array_elements(v_terms) t
+      where jsonb_typeof(t) = 'object' and jsonb_typeof(t->'photo') = 'object'
+    union all select case when jsonb_typeof(p) = 'string' then p #>> '{}' else p->>'slug' end
+      from jsonb_array_elements(case when jsonb_typeof(v_passed) = 'array' then v_passed else '[]' end) p
+      where jsonb_typeof(p) in ('string', 'object')
+    union all select p->>'slug' from jsonb_array_elements(case when jsonb_typeof(v_checked) = 'array' then v_checked else '[]' end) p
+      where jsonb_typeof(p) = 'object') n where n.x is not null;
+  for s in select h.slug, h.updated_at, h.html, h.thumbnail from public.sheets h
+      where h.user_id = uid and h.theme = p_theme and h.kind = 'sheet' and h.slug = any (v_named)
+        and (p_allowed is null or (p_allowed ? h.slug and h.id::text = p_allowed->h.slug->>'id')) order by h.slug for share loop
+    v_dates := v_dates || jsonb_build_object(s.slug, s.updated_at);
+    -- the photos of its published version: the files its html shows, and its card (Codex 3197 on #161)
+    v_pics := v_pics || jsonb_build_object(s.slug, to_jsonb(public.p10_imgs(s.html)
+                || case when s.thumbnail like 'img/%' then array[substr(s.thumbnail, 5)] else '{}'::text[] end));
+  end loop;
+
+  -- "passed": the sheets the pass read, each with the updated_at of the text it read (a plain slug: the current one)
+  if coalesce(jsonb_typeof(v_passed), 'null') <> 'null' then
+    if jsonb_typeof(v_passed) <> 'array' then
+      probs := probs || v_shape;
+    else
+      j := -1;
+      for it in select x from jsonb_array_elements(v_passed) x loop
+        j := j + 1;
+        v_slug := case when jsonb_typeof(it) = 'string' then it #>> '{}'
+                       when jsonb_typeof(it) = 'object' and jsonb_typeof(it->'slug') = 'string' then it->>'slug' end;
+        if coalesce(v_slug, '') = '' then probs := probs || v_shape; continue; end if;
+        if not v_dates ? v_slug then
+          probs := probs || format('passed[%s]: ''%s'' is not a sheet of this notebook%s', j, v_slug,
+                                   case when p_allowed is not null then ' that this publish wrote' else '' end);
+          continue;
+        end if;
+        if jsonb_typeof(it) = 'string' then
+          v_at := v_dates->>v_slug;
+        else
+          v_at := it->>'updated_at';
+          v_t := null;
+          if jsonb_typeof(it->'updated_at') = 'string' and v_at ~ v_date_re then
+            begin v_t := v_at::timestamptz; exception when others then v_t := null; end;
+          end if;
+          if v_t is null then
+            probs := probs || format('passed[%s]: ''%s'': updated_at %s is not a full date-time with its time zone', j, v_slug,
+                                     coalesce(it->'updated_at', 'null'::jsonb));
+            continue;
+          end if;
+          if v_t > (v_dates->>v_slug)::timestamptz then
+            probs := probs || format('passed[%s]: ''%s'': updated_at %s is later than the sheet''s (%s)', j, v_slug, v_at, v_dates->>v_slug);
+            continue;
+          end if;
+        end if;
+        if not v_given ? v_slug or v_at::timestamptz < (v_given->>v_slug)::timestamptz then
+          v_given := v_given || jsonb_build_object(v_slug, v_at);   -- a sheet listed twice: its earliest date
+        end if;
+      end loop;
+      for v_slug, v_at in select x.key, x.value #>> '{}' from jsonb_each(v_given) x loop
+        if v_at::timestamptz < (v_dates->>v_slug)::timestamptz then v_stale := v_stale || v_slug; else v_fresh := v_fresh || v_slug; end if;
+      end loop;
+    end if;
+  end if;
+
+  -- "checked": the version of each sheet whose text the quotes were checked against (rb.py sends it, with or without
+  -- "passed": Codex 1644 on #161). A sheet published again since gets none of the file's items, as a stale sheet of
+  -- "passed", and is neither reconciled nor recorded.
+  v_drop := v_stale; v_seen := '{}';
+  if coalesce(jsonb_typeof(v_checked), 'null') <> 'null' then
+    if jsonb_typeof(v_checked) <> 'array' then
+      probs := probs || 'checked must be a list of {"slug": "…", "updated_at": "…"}'::text;
+    else
+      j := -1;
+      for it in select x from jsonb_array_elements(v_checked) x loop
+        j := j + 1;
+        v_slug := case when jsonb_typeof(it) = 'object' and jsonb_typeof(it->'slug') = 'string' then it->>'slug' end;
+        v_at := case when jsonb_typeof(it) = 'object' and jsonb_typeof(it->'updated_at') = 'string' then it->>'updated_at' end;
+        v_t := null;
+        if v_at ~ v_date_re then
+          begin v_t := v_at::timestamptz; exception when others then v_t := null; end;
+        end if;
+        if coalesce(v_slug, '') = '' or v_t is null then
+          probs := probs || format('checked[%s]: expected {"slug": "…", "updated_at": "<a full date-time with its time zone>"}', j);
+        elsif not v_dates ? v_slug then
+          probs := probs || format('checked[%s]: ''%s'' is not a sheet of this notebook%s', j, v_slug,
+                                   case when p_allowed is not null then ' that this publish wrote' else '' end);
+        elsif v_t > (v_dates->>v_slug)::timestamptz then
+          probs := probs || format('checked[%s]: ''%s'': updated_at %s is later than the sheet''s (%s)', j, v_slug, v_at, v_dates->>v_slug);
+        else
+          v_seen := v_seen || v_slug;
+          if v_t < (v_dates->>v_slug)::timestamptz and not v_slug = any (v_drop) then v_drop := v_drop || v_slug; end if;
+        end if;
+      end loop;
+    end if;
+  end if;
+  -- the worker's: the version of the text it read, for every sheet it names, one where it found no word included
+  -- (Codex 3023 on #161: without it, a sheet published again since the worker read it would be taken as read)
+  if p_allowed is not null then
+    for v_slug in select x from unnest(v_named) x where v_dates ? x and not x = any (v_seen) order by 1 loop
+      probs := probs || format('checked: ''%s'' is missing: give the updated_at of the text the pass read for every sheet the file names (worker_publish answers it in sheets)', v_slug);
+    end loop;
+  end if;
+  v_fresh := array(select x from unnest(v_fresh) x where not x = any (v_drop));
+
+  -- an entry with the same term and sense as an earlier one: {its index: the earlier one's}, found in one query (a
+  -- file of 10 000 entries stays linear: Codex 2979 on #161)
+  select coalesce(jsonb_object_agg(z.i::text, z.f), '{}') into v_dups from (
+    select y.o - 1 i, first_value(y.o - 1) over (partition by y.k order by y.o) f from (
+      select o, public.p10_gl_key(t->>'term') || E'\x1f'
+                || public.p10_gl_key(case when jsonb_typeof(t->'sense') = 'string' then t->>'sense' end) k
+        from jsonb_array_elements(v_terms) with ordinality x(t, o)
+        where jsonb_typeof(t) = 'object' and jsonb_typeof(t->'term') = 'string' and public.p10_gl_clean(t->>'term') is not null
+          and coalesce(jsonb_typeof(t->'sense'), 'null') in ('null', 'string')) y) z
+    where z.i <> z.f;
+
+  -- the entries, checked then made as rb.py's _glossary_row makes them
+  for e in select x from jsonb_array_elements(v_terms) x loop
+    i := i + 1;
+    if jsonb_typeof(e) is distinct from 'object' then probs := probs || format('terms[%s]: not an object', i); continue; end if;
+    v_term := case when jsonb_typeof(e->'term') = 'string' then public.p10_gl_clean(e->>'term') end;
+    v_lbl := format('terms[%s]', i) || case when v_term is not null then format(' « %s »', v_term) else '' end;
+    if v_term is null then probs := probs || (v_lbl || ': term is missing'); end if;
+    if jsonb_typeof(e->'definition') is distinct from 'string' or public.p10_gl_clean(e->>'definition') is null then
+      probs := probs || (v_lbl || ': definition is missing');
+    end if;
+    if jsonb_typeof(e->'forms') is distinct from 'array' or jsonb_array_length(e->'forms') = 0 or exists (
+         select 1 from jsonb_array_elements(e->'forms') x where jsonb_typeof(x) <> 'string' or public.p10_gl_clean(x #>> '{}') is null) then
+      probs := probs || (v_lbl || ': forms must be a list of at least one string');
+    end if;
+    if jsonb_typeof(e->'confidence') is distinct from 'string' or e->>'confidence' not in ('sure', 'unsure') then
+      probs := probs || (v_lbl || ': confidence must be one of sure, unsure');
+    end if;
+    for v_k in select unnest(array['sense', 'kind', 'doubt', 'spelling']) loop
+      if coalesce(jsonb_typeof(e->v_k), 'null') not in ('null', 'string') then
+        probs := probs || (v_lbl || ': ' || v_k || ' must be a string or null');
+      end if;
+    end loop;
+    if public.p10_gl_clean(case when jsonb_typeof(e->'doubt') = 'string' then e->>'doubt' end) is not null
+       and e->>'confidence' is distinct from 'unsure' then
+      probs := probs || (v_lbl || ': doubt goes only with confidence « unsure »');
+    end if;
+    if coalesce(jsonb_typeof(e->'related'), 'null') <> 'null' and (jsonb_typeof(e->'related') <> 'array'
+       or exists (select 1 from jsonb_array_elements(e->'related') x where jsonb_typeof(x) <> 'string')) then
+      probs := probs || (v_lbl || ': related must be a list of strings');
+    end if;
+    v_sense := case when jsonb_typeof(e->'sense') = 'string' then public.p10_gl_clean(e->>'sense') end;
+    v_k := null;
+    if v_term is not null and coalesce(jsonb_typeof(e->'sense'), 'null') in ('null', 'string') then
+      v_k := public.p10_gl_key(v_term) || E'\x1f' || public.p10_gl_key(v_sense);
+      if v_dups ? i::text then
+        probs := probs || (v_lbl || format(': same term and sense as terms[%s]', v_dups->>i::text));
+        v_k := null;
+      end if;
+    end if;
+    v_items := '[]';
+    if coalesce(jsonb_typeof(e->'sheets'), 'null') not in ('null', 'array') then
+      probs := probs || (v_lbl || ': sheets must be a list');
+    else
+      j := -1;
+      -- the entry's forms, made comparable once (not once per item)
+      v_fsq := array(select k from (select public.p10_gl_squash(x #>> '{}') k from jsonb_array_elements(
+                 case when jsonb_typeof(e->'forms') = 'array' then e->'forms' else '[]' end) x where jsonb_typeof(x) = 'string') y where k <> '');
+      for it in select x from jsonb_array_elements(case when jsonb_typeof(e->'sheets') = 'array' then e->'sheets' else '[]' end) x loop
+        j := j + 1;
+        if jsonb_typeof(it) is distinct from 'object' then probs := probs || (v_lbl || format(': sheets[%s]: not an object', j)); continue; end if;
+        if jsonb_typeof(it->'where') is distinct from 'string' or it->>'where' not in ('text', 'title', 'caption', 'chip') then
+          probs := probs || (v_lbl || format(': sheets[%s]: where must be one of text, title, caption, chip', j));
+        end if;
+        v_q := case when jsonb_typeof(it->'quote') = 'string' then public.p10_gl_squash(it->>'quote') end;
+        if coalesce(v_q, '') = '' then
+          probs := probs || (v_lbl || format(': sheets[%s]: quote is missing', j));
+        elsif jsonb_typeof(e->'forms') = 'array' and not exists (select 1 from unnest(v_fsq) k where position(k in v_q) > 0) then
+          probs := probs || (v_lbl || format(': sheets[%s]: the quote holds none of the entry''s forms', j));
+        end if;
+        if jsonb_typeof(it->'slug') is distinct from 'string' or not v_dates ? (it->>'slug') then
+          probs := probs || (v_lbl || format(': sheets[%s]: ''%s'' is not a sheet of this notebook%s', j, it->>'slug',
+                                             case when p_allowed is not null then ' that this publish wrote' else '' end));
+          continue;
+        end if;
+        v_items := v_items || jsonb_build_array(jsonb_build_object('slug', it->'slug', 'quote', it->'quote', 'where', it->'where'));
+      end loop;
+    end if;
+    v_photo := null;
+    if coalesce(jsonb_typeof(e->'photo'), 'null') <> 'null' then
+      if jsonb_typeof(e->'photo') <> 'object' or jsonb_typeof(e->'photo'->'file') is distinct from 'string'
+         or public.p10_gl_clean(e->'photo'->>'file') is null then
+        probs := probs || (v_lbl || ': photo must be null or {slug, file}');
+      elsif jsonb_typeof(e->'photo'->'slug') is distinct from 'string' or not v_dates ? (e->'photo'->>'slug') then
+        probs := probs || (v_lbl || format(': photo: ''%s'' is not a sheet of this notebook', e->'photo'->>'slug'));
+      else
+        v_photo := jsonb_build_object('slug', e->'photo'->>'slug',
+                                      'file', regexp_replace(public.p10_gl_clean(e->'photo'->>'file'), '^img/', ''));
+        -- a file of the sheet's published version only (Codex 3197 on #161): an old photo left in its folder after a
+        -- republication is not one; a photo of a sheet published again since the pass read it is never written
+        if not (v_photo->>'slug' = any (v_drop)) and not coalesce(v_pics->(v_photo->>'slug') ? (v_photo->>'file'), false) then
+          probs := probs || (v_lbl || format(': photo: ''%s'' is not a photo of the published version of sheet ''%s'' (its html or its card)',
+                                             v_photo->>'file', v_photo->>'slug'));
+          v_photo := null;
+        end if;
+      end if;
+    end if;
+    if cardinality(probs) > 0 then continue; end if;
+    v_items := public.p10_gl_items('[]', v_items);
+    -- built apart, then put in place: array_append over a whole expression copied the array at each entry (Codex
+    -- attention on run.mjs:1386, #161: 6 of the 11 s of 10 000 entries)
+    v_row := jsonb_build_object(
+      'key', v_k, 'mine', (select coalesce(jsonb_agg(x->'slug'), '[]') from jsonb_array_elements(v_items) x),
+      'term', v_term, 'sense', v_sense,
+      'forms', (select jsonb_agg(to_jsonb(public.p10_gl_clean(x #>> '{}')) order by o) from jsonb_array_elements(e->'forms') with ordinality t(x, o)),
+      'kind', public.p10_gl_clean(case when jsonb_typeof(e->'kind') = 'string' then e->>'kind' end),
+      'definition', public.p10_gl_clean(e->>'definition'), 'confidence', e->>'confidence',
+      'doubt', public.p10_gl_clean(case when jsonb_typeof(e->'doubt') = 'string' then e->>'doubt' end),
+      'spelling', public.p10_gl_clean(case when jsonb_typeof(e->'spelling') = 'string' then e->>'spelling' end),
+      -- a photo of a sheet published again since: never written (Codex 3120 on #161)
+      'photo', v_photo, 'photo_stale', coalesce(v_photo->>'slug' = any (v_drop), false),
+      'related', coalesce(case when jsonb_typeof(e->'related') = 'array' then e->'related' end, '[]'),
+      'all', jsonb_array_length(v_items),
+      'sheets', (select coalesce(jsonb_agg(x order by o), '[]') from jsonb_array_elements(v_items) with ordinality t(x, o)
+                 where not (x->>'slug' = any (v_drop))));
+    v_rows[cardinality(v_rows) + 1] := v_row;
+  end loop;
+  if cardinality(probs) > 0 then
+    return jsonb_build_object('ok', false, 'error', 'bad_doc', 'problems', to_jsonb(probs));
+  end if;
+
+  v_by_key := (select coalesce(jsonb_object_agg(r->>'key', r->'mine'), '{}') from unnest(v_rows) r);
+  begin
+    foreach e in array v_rows loop
+      -- an entry whose every item was for a sheet published again since the pass read it: nothing of it is written
+      if (e->>'all')::int > 0 and jsonb_array_length(e->'sheets') = 0 then n_skip := n_skip + 1; continue; end if;
+      select * into w from public.glossary_words g where g.user_id = uid and g.theme = p_theme
+        and public.p10_gl_key(g.term) = public.p10_gl_key(e->>'term') and public.p10_gl_key(g.sense) = public.p10_gl_key(e->>'sense')
+        for update;   -- the key of glossary_words_one_entry_key, rb.py's (Codex 3228 on #161)
+      if not found then
+        insert into public.glossary_words (user_id, theme, term, sense, forms, kind, definition, confidence, doubt, spelling,
+                                           photo, related, sheets)
+          values (uid, p_theme, e->>'term', e->>'sense', e->'forms', e->>'kind', e->>'definition', e->>'confidence', e->>'doubt',
+                  e->>'spelling', case when (e->>'photo_stale')::boolean then null else nullif(e->'photo', 'null'::jsonb) end,
+                  e->'related', e->'sheets');
+        n_ins := n_ins + 1;
+      elsif v_replace then
+        -- overwritten, but what is stored for a sheet published again since the pass read it stays (Codex 3149, 3120 on
+        -- #161): its items (checked against the new forms), and its photo
+        v_kept := (select coalesce(jsonb_agg(x order by o), '[]') from jsonb_array_elements(
+                     case when jsonb_typeof(w.sheets) = 'array' then w.sheets else '[]' end) with ordinality t(x, o)
+                   where jsonb_typeof(x) = 'object' and x->>'slug' = any (v_drop));
+        v_sheets := (e->'sheets') || v_kept;
+        -- the stored photo of a sheet published again since is kept, whatever photo the file gives (Codex 3201 on
+        -- #161); a photo the file gives from such a sheet is never written
+        v_ph := case when coalesce(w.photo->>'slug' = any (v_drop), false) or (e->>'photo_stale')::boolean
+                     then w.photo else nullif(e->'photo', 'null'::jsonb) end;
+        for it in select x from jsonb_array_elements(v_kept) x loop
+          if jsonb_typeof(it->'quote') is distinct from 'string' or not exists (select 1 from jsonb_array_elements(e->'forms') k
+               where position(public.p10_gl_squash(k #>> '{}') in public.p10_gl_squash(it->>'quote')) > 0) then
+            probs := probs || format('« %s »: the quote already stored for sheet ''%s'' (published again since the pass read it, so kept) holds none of the entry''s forms (%s)',
+              e->>'term', it->>'slug', (select string_agg(x #>> '{}', ', ') from jsonb_array_elements(e->'forms') x));
+          end if;
+        end loop;
+        if (w.term, w.sense, w.forms, w.kind, w.definition, w.confidence, w.doubt, w.spelling, w.photo, w.related, w.sheets)
+           is not distinct from (e->>'term', e->>'sense', e->'forms', e->>'kind', e->>'definition', e->>'confidence', e->>'doubt',
+                                 e->>'spelling', v_ph, e->'related', v_sheets) then
+          n_same := n_same + 1;
+        else
+          update public.glossary_words g set term = e->>'term', sense = e->>'sense', forms = e->'forms', kind = e->>'kind',
+              definition = e->>'definition', confidence = e->>'confidence', doubt = e->>'doubt', spelling = e->>'spelling',
+              photo = v_ph, related = e->'related', sheets = v_sheets
+            where g.id = w.id;
+          n_upd := n_upd + 1;
+        end if;
+      else
+        -- the stored forms, then the file's it did not have (case and spaces ignored); the stored items, then the file's
+        v_forms := '[]'; v_seen := '{}';
+        for f in select x from jsonb_array_elements((case when jsonb_typeof(w.forms) = 'array' then w.forms else '[]' end) || (e->'forms')) x loop
+          v_k := case when jsonb_typeof(f) = 'string' then public.p10_gl_squash(f #>> '{}') else '' end;
+          if v_k <> '' and not v_k = any (v_seen) then v_seen := v_seen || v_k; v_forms := v_forms || jsonb_build_array(f); end if;
+        end loop;
+        v_sheets := public.p10_gl_items(w.sheets, e->'sheets');
+        for it in select x from jsonb_array_elements(v_sheets) x loop
+          if jsonb_typeof(it->'quote') is distinct from 'string' or not exists (select 1 from unnest(v_seen) k
+               where position(k in public.p10_gl_squash(it->>'quote')) > 0) then
+            probs := probs || format('« %s »: the quote %s sheet ''%s'' holds none of the forms of the merged entry (%s)', e->>'term',
+              case when exists (select 1 from jsonb_array_elements(e->'sheets') y where y->>'slug' is not distinct from it->>'slug')
+                   then 'of' else 'already stored for' end, it->>'slug',
+              (select string_agg(x #>> '{}', ', ') from jsonb_array_elements(v_forms) x));
+          end if;
+        end loop;
+        if v_forms = w.forms and v_sheets = w.sheets then
+          n_same := n_same + 1;
+        else
+          update public.glossary_words g set forms = v_forms, sheets = v_sheets where g.id = w.id;
+          n_upd := n_upd + 1;
+        end if;
+      end if;
+    end loop;
+    if cardinality(probs) > 0 then
+      raise exception using errcode = 'RBGL1', message = 'glossary: a merge would store a quote without a form';
+    end if;
+
+    -- the fresh sheets of "passed" are reconciled: an entry the file does not give for one of them loses that item
+    if cardinality(v_fresh) > 0 then
+      for w in select * from public.glossary_words g where g.user_id = uid and g.theme = p_theme and jsonb_typeof(g.sheets) = 'array'
+          and exists (select 1 from jsonb_array_elements(g.sheets) x where jsonb_typeof(x) = 'object' and x->>'slug' = any (v_fresh))
+          order by g.id for update loop
+        v_mine := array(select jsonb_array_elements_text(coalesce(v_by_key->(public.p10_gl_key(w.term) || E'\x1f' || public.p10_gl_key(w.sense)), '[]')));
+        v_sheets := (select coalesce(jsonb_agg(x order by o), '[]') from jsonb_array_elements(w.sheets) with ordinality t(x, o)
+                     where not (jsonb_typeof(x) = 'object' and x->>'slug' = any (v_fresh) and not (x->>'slug' = any (v_mine))));
+        v_n := jsonb_array_length(w.sheets) - jsonb_array_length(v_sheets);
+        if v_n > 0 then
+          update public.glossary_words g set sheets = v_sheets where g.id = w.id;
+          n_rm := n_rm + v_n;
+        end if;
+      end loop;
+      -- and recorded as read, with the date given; a row never moves back to an earlier date
+      for v_slug in select unnest(v_fresh) order by 1 loop
+        insert into public.glossary_passes as p (user_id, theme, slug, sheet_updated_at, passed_at)
+          values (uid, p_theme, v_slug, (v_given->>v_slug)::timestamptz, now())
+          on conflict (user_id, theme, slug) do update set sheet_updated_at = excluded.sheet_updated_at, passed_at = excluded.passed_at
+          where p.sheet_updated_at <= excluded.sheet_updated_at;
+        get diagnostics v_n = row_count;
+        if v_n = 1 then n_rec := n_rec + 1; else n_kept := n_kept + 1; end if;
+      end loop;
+    end if;
+  exception
+    when sqlstate 'RBGL1' then
+      return jsonb_build_object('ok', false, 'error', 'bad_merge', 'problems', to_jsonb(probs));
+    when unique_violation then   -- an older rb.py inserting the same word without this function: nothing written, call again
+      return jsonb_build_object('ok', false, 'error', 'busy',
+        'problems', jsonb_build_array('another command wrote the same word meanwhile: call again'));
+  end;
+  return jsonb_build_object('ok', true, 'inserted', n_ins, 'updated', n_upd, 'unchanged', n_same, 'skipped', n_skip,
+    'removed', n_rm, 'stale', to_jsonb(array(select x from unnest(v_drop) x order by 1)), 'recorded', n_rec, 'kept', n_kept);
+end $$;
+
+-- The account's own write (`rb.py glossary put`, signed in).
+create or replace function public.glossary_put(p_theme text, p_doc jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+begin
+  if auth.uid() is null then raise exception using errcode = '42501', message = 'glossary: sign in first'; end if;
+  return public.p10_gl_write(auth.uid(), p_theme, p_doc, null);
+end $$;
+
+-- The hosted worker's write, after worker_publish of the same attempt (see the head of this section).
+create or replace function public.worker_glossary_put(p_request uuid, p_attempt uuid, p_theme text, p_doc jsonb,
+  p_cost jsonb default '{}') returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare r public.requests; c public.request_claims; l public.processing_ledger; x public.processing_ledger; v jsonb; g uuid;
+  v_cost jsonb := (case when jsonb_typeof(p_cost) = 'object' then p_cost else '{}'::jsonb end) || '{"kind": "glossary"}'::jsonb;
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null or p_request is null then raise exception using errcode = '22023', message = 'worker: request and attempt required'; end if;
+  -- a video attempt of this request: a glossary row of the ledger is not one (p10_pair, Codex 3235 on #161)
+  if not public.p10_pair(p_request, p_attempt) then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  select * into r from public.requests q where q.id = p_request for share;
+  select * into c from public.request_claims k where k.request_id = p_request for share;
+  if c.request_id is null then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  -- the attempt's own row (worker_publish writes it holding the claim's row: it is settled here)
+  select * into l from public.processing_ledger y where y.attempt = p_attempt and y.glossary_of is null;
+  -- a notebook its publish did not write in: refused, and no cost kept, whatever the name (Codex 3264, 3338 on #161)
+  if l.wrote_themes is not null and (p_theme is null or not (p_theme = any (l.wrote_themes))) then
+    return jsonb_build_object('ok', false, 'error', 'bad_doc',
+      'problems', jsonb_build_array(format('''%s'' is not a notebook this publish wrote in', p_theme)));
+  end if;
+  -- the pass's own row of the ledger: one per attempt and notebook its publish wrote in (Codex 3236 on #161); an
+  -- attempt whose notebooks are not known (nothing published, or published before this schema) gets one row whatever
+  -- the notebook named: a cost is kept once per (attempt, notebook accepted) (Codex 3338 on #161)
+  g := md5('reelbook glossary ' || p_attempt::text || '/' || case when l.wrote_themes is not null then p_theme else '' end)::uuid;
+  -- one call per key at a time (Codex 3242 on #161): the same call sent again waits here, then reads the first one's
+  -- answer below; the pass is never run twice
+  perform pg_advisory_xact_lock(hashtext('reelbook glossary attempt'), hashtext(g::text));
+  select * into x from public.processing_ledger y where y.attempt = g;
+  if x.attempt is not null then
+    -- only this pass's own row is replayed: a glossary row of this attempt and request; any other row under that id
+    -- (a video's attempt) is never read back nor charged (Codex 3310 on #161)
+    if x.kind is distinct from 'glossary' or x.glossary_of is distinct from p_attempt or x.request_id is distinct from p_request then
+      return jsonb_build_object('ok', false, 'error', 'bad_attempt');
+    end if;
+    perform public.p10_ledger(g, null, p_request, 'lost', null, false, v_cost, null);   -- a late cost, once
+    return public.p10_answer(g);
+  end if;
+  -- the lease is live, the request still this claim's and nothing published yet: nothing written, nothing kept (the
+  -- worker publishes first). A request deleted or taken back meanwhile is not this case (Codex 3248 on #161).
+  if l.attempt is null and c.attempt = p_attempt and c.lease_until > clock_timestamp() and r.id is not null
+     and r.user_id = c.user_id and r.status = 'processing' and r.processed_at is not distinct from c.claimed_at then
+    return jsonb_build_object('ok', false, 'error', 'not_published');
+  end if;
+  if l.outcome is distinct from 'published' or l.wrote_sheets is null or c.attempt is distinct from p_attempt or r.id is null
+     or r.user_id is distinct from c.user_id or l.user_id is distinct from c.user_id or r.status is distinct from 'done'
+     or l.at < clock_timestamp() - interval '30 minutes' then
+    v := jsonb_build_object('ok', false, 'error', 'lease_lost');
+  else
+    -- the sheets this publish wrote, by identity (worker_publish kept them: Codex 3259, 3002 on #161), never a sheet
+    -- of its session from another video, one added since, nor one made again under the same slug
+    v := public.p10_gl_write(c.user_id, p_theme, case when jsonb_typeof(p_doc) = 'object' then p_doc - 'replace' else p_doc end, l.wrote_sheets);
+    -- nothing written, nothing kept: call again (busy), or send a corrected pass for the same attempt (a file refused,
+    -- too large or wrong, bad_doc or bad_merge: Codex 3373 on #161); the key stays free until a pass is taken, so the
+    -- cost is kept once, with the pass accepted
+    if v->>'error' in ('busy', 'bad_doc', 'bad_merge') then return v; end if;
+  end if;
+  perform public.p10_ledger(g, c.user_id, p_request,
+    case when (v->>'ok')::boolean then 'published' when v->>'error' = 'lease_lost' then 'lost' else 'failed' end,
+    v->>'error', false, v_cost, null);
+  update public.processing_ledger y set answer = v, glossary_of = p_attempt where y.attempt = g;
+  return v;
+end $$;
+
+-- Internal: run by the functions above as their owner only.
+revoke execute on function public.p10_gl_squash(text) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_gl_items(jsonb, jsonb) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_gl_write(uuid, text, jsonb, jsonb) from public, anon, authenticated, service_role;
+-- The account's: authenticated only.
+revoke execute on function public.glossary_put(text, jsonb) from public, anon, service_role;
+grant execute on function public.glossary_put(text, jsonb) to authenticated;
+-- The worker's: its role only, when the role exists (made in the section above).
+revoke execute on function public.worker_glossary_put(uuid, uuid, text, jsonb, jsonb) from public, anon, authenticated, service_role;
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'reelbook_worker') then
+    execute 'grant execute on function public.worker_glossary_put(uuid, uuid, text, jsonb, jsonb) to reelbook_worker';
+  end if;
 end $$;

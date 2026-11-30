@@ -22,7 +22,7 @@ const ok = (cond, msg, extra) => { if (cond) { oks++; console.log('ok   ' + msg)
 const conn = async (user = 'postgres') => { const c = new pgpkg.Client({ host: 'localhost', port: PORT, user, password: 'pw', database: 'reelbook' }); c.on('error', () => {}); clients.push(c); await c.connect(); return c; };
 const clients = [];
 try {
-  const boot = pg.getPgClient(); await boot.connect(); await boot.query('create database reelbook'); await boot.end();
+  const boot = pg.getPgClient(); await boot.connect(); await boot.query(`create database reelbook template template0 encoding 'UTF8' lc_collate 'C' lc_ctype 'C'`);   // "C": the hardest case for lower() (Codex 3228 on #161) await boot.end();
   const su = await conn();
   await su.query(stubs);
   const warn = []; su.on('notice', n => warn.push(n.message));
@@ -1057,15 +1057,467 @@ try {
   ok((await su.query(`select paused from public.worker_settings`)).rows[0]?.paused === true, 'B17 (1708): replay: the owner\'s stop (paused) is kept');
   await su.query(`update public.worker_settings set paused = false`);
 
+  // ---- 19. S1b: the glossary write in one piece (glossary_put, worker_glossary_put) ---------------------------------
+  {   // a block: its names are its own
+  await clean();
+  await su.query(`update public.worker_settings set paused = false`);
+  const G = await fresh('g1');
+  const gput = async (k, theme, d) => (await user(k, 'select public.glossary_put($1, $2::jsonb) as r', [theme, JSON.stringify(d)]))[0].r;
+  const wput = (req, att, theme, d, c = {}, claims = W) => worker('worker_glossary_put', [req, att, theme, JSON.stringify(d), JSON.stringify(c)], claims);
+  const at = async slug => (await su.query(`select to_jsonb(updated_at) #>> '{}' t from public.sheets where user_id = $1 and slug = $2`, [G, slug])).rows[0]?.t;
+  const republish = (slug, html) => su.query(`update public.sheets set html = $3 where user_id = $1 and slug = $2`, [G, slug, html]);
+  const words = async () => (await su.query(`select term, forms, sheets from public.glossary_words where user_id = $1 order by lower(term)`, [G])).rows;
+  const linked = async slug => (await words()).filter(x => x.sheets.some(i => i.slug === slug)).map(x => x.term);
+  const passAt = async slug => (await su.query(`select to_jsonb(sheet_updated_at) #>> '{}' t from public.glossary_passes where user_id = $1 and slug = $2`, [G, slug])).rows[0]?.t;
+  const term = (t, slug, quote, extra = {}) => ({ term: t, sense: null, forms: [t], definition: 'A word of ' + t + '.', confidence: 'sure', sheets: [{ slug, quote, where: 'text' }], ...extra });
+  const gmake = async html => {   // one video of g1 published by the worker: its request, attempt and sheet
+    const req = await addReq(G, 'https://www.tiktok.com/@g/video/' + uuid().slice(0, 8));
+    const a = uuid(); const c = await worker('worker_claim', [a, 300, []]);
+    const slug = 'kite-' + a.slice(0, 8);
+    await worker('worker_publish_begin', [req, a, [slug], 1000]);
+    const p = await worker('worker_publish', [req, a, doc(slug, { html }), cost]);
+    return { req, a, slug, c, p };
+  };
+  const v1 = await gmake('<p>Il faut border fort avant le saut.</p>');
+  ok(v1.c.request?.id === v1.req && v1.p.ok, 'S1b: the worker published a sheet of g1', v1.p);
+
+  // the Mac alone: insert, record, replay unchanged
+  const t1 = await at(v1.slug);
+  const m1 = await gput('g1', 'strength', { notebook: 'strength', terms: [term('border', v1.slug, 'border fort')], passed: [{ slug: v1.slug, updated_at: t1 }] });
+  ok(m1.ok && m1.inserted === 1 && m1.recorded === 1 && m1.stale.length === 0, 'S1b glossary_put: a new entry inserted, the sheet recorded as read', m1);
+  ok(await passAt(v1.slug) === t1, 'S1b glossary_put: glossary_passes holds the date given');
+  const m1b = await gput('g1', 'strength', { notebook: 'strength', terms: [term('border', v1.slug, 'border fort')], passed: [{ slug: v1.slug, updated_at: t1 }] });
+  ok(m1b.ok && m1b.inserted === 0 && m1b.unchanged === 1 && m1b.removed === 0, 'S1b glossary_put replayed: unchanged, nothing written twice', m1b);
+
+  // two passes (the Mac and the worker) with a republication between them, Mac first: the worker's reconciles
+  await republish(v1.slug, '<p>Choquer vite pour ralentir.</p>');
+  const t2 = await at(v1.slug);
+  const s1 = await wput(v1.req, v1.a, 'strength', { notebook: 'strength', terms: [term('choquer', v1.slug, 'Choquer vite')], passed: [{ slug: v1.slug, updated_at: t2 }], checked: [{ slug: v1.slug, updated_at: t2 }] }, { usd: 0.3, calls: 1 });
+  ok(s1.ok && s1.inserted === 1 && s1.removed === 1 && s1.recorded === 1, 'S1b Mac then republish then worker: the worker\'s pass takes the old word off the sheet', s1);
+  ok(JSON.stringify(await linked(v1.slug)) === '["choquer"]' && await passAt(v1.slug) === t2, 'S1b: no wrong link (border off the new text), recorded at the new date', await linked(v1.slug));
+
+  // the other order: the worker's pass on the new text first, then the Mac's pass of the old text lands: stale
+  const v2 = await gmake('<p>Garde le crantage.</p>');
+  const u1 = await at(v2.slug);   // the Mac reads v1 of the sheet here
+  await republish(v2.slug, '<p>Le bord de fuite mord.</p>');
+  const u2 = await at(v2.slug);
+  const s2 = await wput(v2.req, v2.a, 'strength', { terms: [term('bord de fuite', v2.slug, 'bord de fuite mord')], passed: [{ slug: v2.slug, updated_at: u2 }], checked: [{ slug: v2.slug, updated_at: u2 }] }, { usd: 0.2 });
+  ok(s2.ok && s2.inserted === 1 && s2.recorded === 1, 'S1b worker first, on the new text', s2);
+  const m2 = await gput('g1', 'strength', { terms: [term('crantage', v2.slug, 'Garde le crantage')], passed: [{ slug: v2.slug, updated_at: u1 }] });
+  ok(m2.ok && JSON.stringify(m2.stale) === JSON.stringify([v2.slug]) && m2.skipped === 1 && m2.inserted === 0 && m2.recorded === 0 && m2.removed === 0,
+    'S1b then the Mac\'s pass of the old text: the sheet is stale, its word skipped, nothing reconciled nor recorded', m2);
+  ok(JSON.stringify(await linked(v2.slug)) === '["bord de fuite"]' && await passAt(v2.slug) === u2 && !(await words()).some(x => x.term === 'crantage'),
+    'S1b: no wrong link, the newer record kept', await linked(v2.slug));
+
+  // true concurrency: a put holds its notebook; the other put and a republication of a named sheet wait for it
+  const v3 = await gmake('<p>Le waterstart demande du calme.</p>');
+  const x1 = await at(v3.slug);
+  const mac = await conn('authenticator');
+  await mac.query('begin'); await mac.query('set local role authenticated');
+  await mac.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: G, role: 'authenticated' })]);
+  const mx = (await mac.query('select public.glossary_put($1, $2::jsonb) as r', ['strength',
+    JSON.stringify({ terms: [term('waterstart', v3.slug, 'Le waterstart')], passed: [{ slug: v3.slug, updated_at: x1 }] })])).rows[0].r;
+  let wDone = false;
+  const wBusy = wput(v3.req, v3.a, 'strength', { terms: [term('calme', v3.slug, 'du calme')], passed: [{ slug: v3.slug, updated_at: x1 }], checked: [{ slug: v3.slug, updated_at: x1 }] }, { usd: 0.1 }).then(r => { wDone = true; return r; });
+  await new Promise(res => setTimeout(res, 400));
+  ok(mx.ok && !wDone, 'S1b at once: while the Mac\'s put is open, the worker\'s put on the same notebook waits', { mx, wDone });
+  await mac.query('commit');
+  const wx = await wBusy;
+  ok(wx.ok && wx.inserted === 1 && wx.recorded === 1, 'S1b at once: the worker\'s put runs after the Mac\'s commit (same text, both recorded)', wx);
+  await mac.query('begin'); await mac.query('set local role authenticated');
+  await mac.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: G, role: 'authenticated' })]);
+  const my = (await mac.query('select public.glossary_put($1, $2::jsonb) as r', ['strength',
+    JSON.stringify({ terms: [], passed: [{ slug: v3.slug, updated_at: x1 }] })])).rows[0].r;
+  let pDone = false;
+  const pub = await conn();
+  const pBusy = pub.query(`update public.sheets set html = '<p>Nouveau texte.</p>' where user_id = $1 and slug = $2`, [G, v3.slug]).then(r => { pDone = true; return r; });
+  await new Promise(res => setTimeout(res, 400));
+  ok(my.ok && my.recorded === 1 && !pDone, 'S1b at once: while a put is open, a republication of a sheet it names waits', { my, pDone });
+  await mac.query('commit'); await pBusy;
+  const x2 = await at(v3.slug);
+  ok(new Date(x2) > new Date(x1) && await passAt(v3.slug) === x1, 'S1b at once: the republication lands after the put: the sheet needs the pass again', { x1, x2 });
+
+  // replay of the worker's call: the answer kept, the cost taken once, never a video
+  const s1r = await wput(v1.req, v1.a, 'strength', { terms: [] }, { usd: 9 });
+  ok(s1r.ok && s1r.replay === true && s1r.inserted === 1 && s1r.removed === 1, 'S1b worker_glossary_put replayed: the first answer, replay true, nothing written', s1r);
+  const gl = (await su.query(`select kind, counted, usd::float u, outcome, request_id from public.processing_ledger where request_id = $1 order by kind`, [v1.req])).rows;
+  ok(gl.length === 2 && gl[0].kind === 'glossary' && !gl[0].counted && gl[0].u === 0.3 && gl[0].outcome === 'published' && gl[1].kind === 'video',
+    'S1b ledger: one glossary row next to the video\'s, not counted, its cost kept (not the replay\'s)', gl);
+  ok((await su.query('select public.p10_used($1) n', [G])).rows[0].n === 3, 'S1b: the glossary passes count no video (3 videos, 3 counted)');
+  const spend = (await su.query(`select sum(usd)::float s from public.processing_ledger where user_id = $1 and kind = 'glossary'`, [G])).rows[0].s;
+  ok(Math.abs(spend - 0.6) < 1e-9, 'S1b: the passes\' cost is in the ledger, so in the month\'s spend', spend);
+
+  // the worker before its publish, after its window, on a sheet it did not publish
+  const reqE = await addReq(G, 'https://www.tiktok.com/@g/video/early');
+  const aE = uuid(); await worker('worker_claim', [aE, 300, []]);
+  const early = await wput(reqE, aE, 'strength', { terms: [] }, { usd: 0.1 });
+  ok(early.ok === false && early.error === 'not_published' && !(await su.query(`select 1 from public.processing_ledger where request_id = $1`, [reqE])).rows.length,
+    'S1b before the publish: not_published, nothing kept', early);
+  const slugE = 'kite-' + aE.slice(0, 8);
+  await worker('worker_publish_begin', [reqE, aE, [slugE], 1000]);
+  await worker('worker_publish', [reqE, aE, doc(slugE, { html: '<p>Choquer encore.</p>' }), cost]);
+  const other = await wput(reqE, aE, 'strength', { terms: [term('choquer', v1.slug, 'Choquer vite')] }, { usd: 0.1 });
+  ok(other.ok === false && other.error === 'bad_doc' && /that this publish wrote/.test(other.problems.join(' ')), 'S1b: a sheet another publish wrote: bad_doc, nothing written', other);
+  const v4 = await gmake('<p>Le kite à midi.</p>');
+  await su.query(`update public.processing_ledger set at = now() - interval '31 minutes' where attempt = $1`, [v4.a]);
+  const late = await wput(v4.req, v4.a, 'strength', { terms: [term('midi', v4.slug, 'kite à midi')], passed: [v4.slug] }, { usd: 0.15 });
+  ok(late.ok === false && late.error === 'lease_lost' && !(await words()).some(x => x.term === 'midi') && !(await passAt(v4.slug)),
+    'S1b expired: 30 minutes after the publish, lease_lost, nothing written, the sheet left to read', late);
+  const lateRow = (await su.query(`select outcome, kind, usd::float u from public.processing_ledger where request_id = $1 and kind = 'glossary'`, [v4.req])).rows;
+  ok(lateRow.length === 1 && lateRow[0].outcome === 'lost' && lateRow[0].u === 0.15, 'S1b expired: its cost still in the ledger (lost)', lateRow);
+  const v5 = await gmake('<p>Le kite à midi.</p>');
+  await su.query(`update public.requests set status = 'queued' where id = $1`, [v5.req]);
+  const moved = await wput(v5.req, v5.a, 'strength', { terms: [term('midi', v5.slug, 'kite à midi')] }, {});
+  ok(moved.ok === false && moved.error === 'lease_lost', 'S1b: a request no longer done (queued again by its user): lease_lost', moved);
+  await su.query(`update public.requests set status = 'done' where id in ($1, $2)`, [v4.req, v5.req]);
+
+  // keys and roles
+  ok(/^42501 worker: unknown or revoked key/.test(await err(() => wput(v1.req, v1.a, 'strength', { terms: [] }, {}, { role: 'reelbook_worker', kid: 'nope-nope-1' }))),
+    'S1b worker_glossary_put with an unknown kid: 42501');
+  ok((await wput(v1.req, uuid(), 'strength', { terms: [] })).error === 'bad_attempt', 'S1b worker_glossary_put: an attempt that is not the request\'s: bad_attempt');
+  ok(/^42501 permission denied/.test(await err(() => user('g1', 'select public.worker_glossary_put($1, $2, $3, $4)', [v1.req, v1.a, 'strength', '{}']))), 'S1b authenticated cannot call worker_glossary_put');
+  ok(/^42501 permission denied/.test(await err(() => as(w, {}, 'anon', `select public.glossary_put('strength', '{}')`))), 'S1b anon cannot call glossary_put');
+  ok(/^42501 permission denied/.test(await err(() => as(w, W, 'reelbook_worker', `select public.glossary_put('strength', '{}')`))), 'S1b the worker cannot call glossary_put');
+  ok(/^42501 permission denied/.test(await err(() => as(w, W, 'reelbook_worker', `select public.p10_gl_write($1, 'strength', '{}', null)`, [G]))), 'S1b the worker cannot call p10_gl_write');
+
+  // the account's own notebook and sheets only; the checks; a merge that would store a quote without a form
+  ok((await gput('a', 'nope', { terms: [] })).error === 'no_notebook', 'S1b glossary_put: a notebook that is not the account\'s: no_notebook');
+  const foreign = await gput('a', 'strength', { terms: [term('border', v1.slug, 'border fort')] });
+  ok(foreign.error === 'bad_doc' && /is not a sheet of this notebook/.test(foreign.problems[0]), 'S1b glossary_put: another account\'s sheet: bad_doc', foreign);
+  const bad = await gput('g1', 'strength', { terms: [{ term: ' ', forms: [], confidence: 'maybe', doubt: 'x', sheets: [{ slug: v1.slug, quote: 'zzz', where: 'nowhere' }] }],
+    passed: [{ slug: v1.slug, updated_at: '2026-01-01' }] });
+  ok(bad.error === 'bad_doc' && bad.problems.length >= 5, 'S1b glossary_put: every problem at once, nothing written', bad.problems);
+  await su.query(`insert into public.glossary_words (user_id, theme, term, forms, definition, confidence, sheets)
+                  values ($1, 'strength', 'bord', '["bord"]', 'x', 'sure', $2)`, [G, JSON.stringify([{ slug: v2.slug, quote: 'zzz', where: 'text' }])]);
+  const before = JSON.stringify(await words());
+  const merge = await gput('g1', 'strength', { terms: [term('bord', v3.slug, 'Nouveau', { forms: ['nouveau'] })] });
+  ok(merge.error === 'bad_merge' && JSON.stringify(await words()) === before, 'S1b glossary_put: a merge that would keep a quote without a form: bad_merge, nothing written', merge);
+  const rep = await gput('g1', 'strength', { replace: true, terms: [term('bord', v3.slug, 'Nouveau', { forms: ['nouveau'] })] });
+  ok(rep.ok && rep.updated === 1 && JSON.stringify((await words()).find(x => x.term === 'bord').sheets) === JSON.stringify([{ slug: v3.slug, quote: 'Nouveau', where: 'text' }]),
+    'S1b glossary_put with replace: the entry overwritten', rep);
+
+  // ---- 19b. Codex pass 1 (PR #161) --------------------------------------------------------------------------------
+  const ledgerOf = async req => (await su.query(`select attempt, kind, outcome, reason, usd::float u, answer from public.processing_ledger
+                                                  where request_id = $1 order by kind, at`, [req])).rows;
+  const word = async t => (await su.query(`select term, forms, sheets, photo from public.glossary_words where user_id = $1 and theme = 'strength' and term = $2`, [G, t])).rows[0];
+  // 3149: an old --replace, its sheet A stale and B fresh, keeps the association a newer pass stored for A
+  const pA = await gmake('<p>Le lof avant tout.</p>'), pB = await gmake('<p>Encore du lof ici.</p>');
+  const a0 = await at(pA.slug), b0 = await at(pB.slug);
+  await republish(pA.slug, '<p>Lofer doucement : le lof revient.</p>');
+  const a1 = await at(pA.slug);
+  const recent = await gput('g1', 'strength', { terms: [term('lof', pA.slug, 'le lof revient')], passed: [{ slug: pA.slug, updated_at: a1 }] });
+  const oldRep = await gput('g1', 'strength', { replace: true, terms: [term('lof', pA.slug, 'Le lof avant', { sheets: [{ slug: pA.slug, quote: 'Le lof avant', where: 'text' }, { slug: pB.slug, quote: 'du lof ici', where: 'text' }] })],
+    passed: [{ slug: pA.slug, updated_at: a0 }, { slug: pB.slug, updated_at: b0 }] });
+  const lof = await word('lof');
+  ok(recent.ok && oldRep.ok && JSON.stringify(oldRep.stale) === JSON.stringify([pA.slug]) && lof.sheets.length === 2
+     && lof.sheets.some(i => i.slug === pA.slug && i.quote === 'le lof revient') && lof.sheets.some(i => i.slug === pB.slug && i.quote === 'du lof ici'),
+    'S1b Codex 3149: an old --replace with A stale keeps the item a newer pass stored for A (and writes B\'s)', { oldRep, lof });
+  // 3120: a new word's photo from a stale sheet is not written; with --replace the stored photo is kept
+  const ph = await gput('g1', 'strength', { terms: [term('aileron', pA.slug, 'Le lof avant', { forms: ['lof'], sheets: [{ slug: pA.slug, quote: 'Le lof avant', where: 'text' }, { slug: pB.slug, quote: 'du lof ici', where: 'text' }],
+    photo: { slug: pA.slug, file: 'img/01-old.jpg' } })], passed: [{ slug: pA.slug, updated_at: a0 }, { slug: pB.slug, updated_at: b0 }] });
+  ok(ph.ok && ph.inserted === 1 && (await word('aileron')).photo === null, 'S1b Codex 3120: a new word\'s photo from a stale sheet: not written', { ph, w: await word('aileron') });
+  await su.query(`update public.glossary_words set photo = $2 where user_id = $1 and term = 'aileron'`, [G, JSON.stringify({ slug: pB.slug, file: '01-b.jpg' })]);
+  const phr = await gput('g1', 'strength', { replace: true, terms: [term('aileron', pB.slug, 'du lof ici', { forms: ['lof'], photo: { slug: pA.slug, file: 'img/01-old.jpg' } })],
+    passed: [{ slug: pA.slug, updated_at: a0 }, { slug: pB.slug, updated_at: b0 }] });
+  ok(phr.ok && (await word('aileron')).photo?.slug === pB.slug && (await word('aileron')).photo?.file === '01-b.jpg',
+    'S1b Codex 3120: --replace with a photo from a stale sheet keeps the stored photo', { phr, w: await word('aileron') });
+  const lofNow = JSON.stringify(await word('lof'));
+  const keptBad = await gput('g1', 'strength', { replace: true, terms: [term('lof', pB.slug, 'du lof ici', { forms: ['du lof'] })],
+    passed: [{ slug: pA.slug, updated_at: a0 }, { slug: pB.slug, updated_at: b0 }] });
+  ok(keptBad.error === 'bad_merge' && /published again since the pass read it, so kept/.test(keptBad.problems.join(' ')) && JSON.stringify(await word('lof')) === lofNow,
+    'S1b Codex 3149: --replace whose new forms are not in the item kept for a stale sheet: bad_merge, nothing written', keptBad);
+  // 1644 (the function's side): "checked", the versions the quotes were checked on, even without "passed"
+  const chk = await gput('g1', 'strength', { terms: [term('lofer', pA.slug, 'Le lof avant', { forms: ['lof'] })], checked: [{ slug: pA.slug, updated_at: a0 }] });
+  ok(chk.ok && chk.inserted === 0 && chk.skipped === 1 && JSON.stringify(chk.stale) === JSON.stringify([pA.slug]) && !(await word('lofer')),
+    'S1b Codex 1644: without passed, an item checked on an older version of its sheet is not written', chk);
+  const chk2 = await gput('g1', 'strength', { terms: [term('lofer', pA.slug, 'Lofer doucement')], checked: [{ slug: pA.slug, updated_at: a1 }] });
+  ok(chk2.ok && chk2.inserted === 1 && chk2.recorded === 0, 'S1b Codex 1644: checked on the current version: written, nothing recorded', chk2);
+  const chk3 = await gput('g1', 'strength', { terms: [], checked: [{ slug: pA.slug, updated_at: '2099-01-01T00:00:00Z' }, { slug: 'nope', updated_at: a1 }, 7] });
+  ok(chk3.error === 'bad_doc' && chk3.problems.length === 3, 'S1b: checked is checked as passed is (shape, sheet, date)', chk3);
+
+  // 3242: the same attempt sent twice at once: the second waits, then gets the first's answer; the pass runs once
+  const pC = await gmake('<p>Un jibe propre.</p>');
+  const wk = await conn('authenticator');
+  await wk.query('begin'); await wk.query('set local role reelbook_worker');
+  await wk.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(W)]);
+  const jdoc = { terms: [term('jibe', pC.slug, 'Un jibe')], passed: [{ slug: pC.slug, updated_at: await at(pC.slug) }], checked: [{ slug: pC.slug, updated_at: await at(pC.slug) }] };
+  const j1 = (await wk.query('select public.worker_glossary_put($1, $2, $3, $4, $5) as r', [pC.req, pC.a, 'strength', JSON.stringify(jdoc), JSON.stringify({ usd: 0.2 })])).rows[0].r;
+  let j2Done = false;
+  const j2p = wput(pC.req, pC.a, 'strength', jdoc, { usd: 0.7 }).then(r => { j2Done = true; return r; });
+  await new Promise(res => setTimeout(res, 400));
+  const j2Early = j2Done;
+  await wk.query('commit');
+  const j2 = await j2p;
+  const jl = (await ledgerOf(pC.req)).filter(x => x.kind === 'glossary');
+  ok(j1.inserted === 1 && !j2Early && j2.replay === true && j2.inserted === 1 && jl.length === 1 && jl[0].answer.inserted === 1 && jl[0].u === 0.2,
+    'S1b Codex 3242: a concurrent replay of the attempt waits, then gets the first answer (the pass ran once, its cost once)', { j1, j2, j2Early, jl });
+
+  // 3259: only the sheets this publish wrote: never an exercise added to its session after the publish
+  const reqS = await addReq(G, 'https://www.tiktok.com/@g/video/' + uuid().slice(0, 8));
+  const aS = uuid(); await worker('worker_claim', [aS, 300, []]);
+  const slugS = 'kite-' + aS.slice(0, 8);
+  await worker('worker_publish_begin', [reqS, aS, [slugS], 1000]);
+  const pubS = await worker('worker_publish', [reqS, aS, { ...doc(slugS, { html: '<p>Un saut.</p>' }), session: { slug: 'ses-' + aS.slice(0, 8), theme: 'strength', title: 'S', items: [{ slug: slugS }] } }, cost]);
+  await su.query(`update public.sessions set items = items || $3::jsonb where user_id = $1 and slug = $2`, [G, 'ses-' + aS.slice(0, 8), JSON.stringify([{ slug: v1.slug }])]);
+  const v1Before = JSON.stringify(await linked(v1.slug));
+  const added = await wput(reqS, aS, 'strength', { terms: [], passed: [{ slug: v1.slug, updated_at: await at(v1.slug) }] });
+  ok(pubS.ok && added.error === 'bad_doc' && JSON.stringify(await linked(v1.slug)) === v1Before,
+    'S1b Codex 3259: an exercise added to the session after the publish is not this publish\'s: bad_doc, nothing reconciled', { pubS, added });
+
+  // 3264: the notebook must be one this publish wrote in, a term without sheets included
+  await su.query(`insert into public.user_themes (user_id, id, title) values ($1, 'kitesurf', 'Kitesurf') on conflict do nothing`, [G]);
+  const nb = await wput(pC.req, pC.a, 'kitesurf', { terms: [{ ...term('hors', pC.slug, 'x'), sheets: [] }] });
+  ok(nb.ok === false && nb.error === 'bad_doc' && !(await su.query(`select 1 from public.glossary_words where user_id = $1 and theme = 'kitesurf'`, [G])).rows.length,
+    'S1b Codex 3264: a notebook this publish did not write in: bad_doc, no word inserted there', nb);
+
+  // 3236: one publish in two technique notebooks: one pass per notebook (the replay key is the attempt and the notebook)
+  const req2 = await addReq(G, 'https://www.tiktok.com/@g/video/' + uuid().slice(0, 8));
+  const a2 = uuid(); await worker('worker_claim', [a2, 300, []]);
+  const s2a = 'kite-a' + a2.slice(0, 6), s2b = 'kite-b' + a2.slice(0, 6);
+  await worker('worker_publish_begin', [req2, a2, [s2a, s2b], 1000]);
+  const pub2 = await worker('worker_publish', [req2, a2, { sheets: [doc(s2a, { html: '<p>Un squat.</p>' }).sheets[0], doc(s2b, { theme: 'kitesurf', html: '<p>Un bord.</p>' }).sheets[0]] }, cost]);
+  const n1 = await wput(req2, a2, 'strength', { terms: [term('squat', s2a, 'Un squat')], passed: [s2a], checked: (pub2.sheets || []).filter(x => x.slug === s2a) }, { usd: 0.1 });
+  const n2 = await wput(req2, a2, 'kitesurf', { terms: [term('bord', s2b, 'Un bord')], passed: [s2b], checked: (pub2.sheets || []).filter(x => x.slug === s2b) }, { usd: 0.1 });
+  const n2r = await wput(req2, a2, 'kitesurf', { terms: [] }, { usd: 0.1 });
+  ok(pub2.ok && n1.ok && n1.inserted === 1 && n2.ok && !n2.replay && n2.inserted === 1 && n2r.replay === true && n2r.inserted === 1
+     && (await ledgerOf(req2)).filter(x => x.kind === 'glossary').length === 2,
+    'S1b Codex 3236: a publish in two notebooks takes one pass per notebook, each replayed on its own', { pub2, n1, n2, n2r });
+
+  // 3235: a glossary row of the ledger is not an attempt of the request
+  const gRow = (await ledgerOf(v1.req)).find(x => x.kind === 'glossary').attempt;
+  const nRows = (await ledgerOf(v1.req)).length;
+  const fake = await wput(v1.req, gRow, 'strength', { terms: [] }, { usd: 5 });
+  ok(fake.error === 'bad_attempt' && (await ledgerOf(v1.req)).length === nRows, 'S1b Codex 3235: a glossary row\'s id as the attempt: bad_attempt, no row, no cost', fake);
+
+  // 3267: a late glossary call after needs_computer: the Mac still gets the link
+  const reqM = await addReq(G, 'https://www.instagram.com/reel/' + uuid().slice(0, 8));
+  const aM = uuid(); await worker('worker_claim', [aM, 300, []]);
+  await worker('worker_settle', [reqM, aM, 'error', 'needs_computer', 'Instagram asked for a sign-in', null, { usd: 0.01 }]);
+  await new Promise(res => setTimeout(res, 20));
+  const lateM = await wput(reqM, aM, 'strength', { terms: [] }, { usd: 0.05 });
+  ok(lateM.error === 'lease_lost' && (await su.query('select public.p10_to_computer($1) b', [reqM])).rows[0].b === true,
+    'S1b Codex 3267: a glossary row after needs_computer: the routing still reads the video\'s outcome', { lateM, rows: await ledgerOf(reqM) });
+
+  // 3248: the request deleted while its lease is live: lease_lost, the cost kept
+  const reqD = await addReq(G, 'https://www.tiktok.com/@g/video/' + uuid().slice(0, 8));
+  const aD = uuid(); await worker('worker_claim', [aD, 300, []]);
+  await su.query('delete from public.requests where id = $1', [reqD]);
+  const del = await wput(reqD, aD, 'strength', { terms: [] }, { usd: 0.25 });
+  const delRow = (await ledgerOf(reqD)).filter(x => x.kind === 'glossary');
+  ok(del.error === 'lease_lost' && delRow.length === 1 && delRow[0].outcome === 'lost' && delRow[0].u === 0.25,
+    'S1b Codex 3248: the request deleted during its lease: lease_lost, the cost kept (lost)', { del, delRow });
+  await su.query('update public.request_claims set lease_until = null where request_id = $1', [reqD]);
+
+  // ---- 19c. Codex pass 2 (PR #161) --------------------------------------------------------------------------------
+  // 3023: the worker reads A at T1, the Mac publishes A again at T2 and records its word, then the worker's pass of T1
+  // lands with passed and no checked (it found no word on A): before, A was taken as read at T2 and the Mac's word removed
+  const q1 = await gmake('<p>Un saut regulier.</p>');
+  ok(q1.p.sheets?.length === 1 && q1.p.sheets[0].slug === q1.slug && q1.p.sheets[0].updated_at === await at(q1.slug),
+    'S1b Codex 3023: worker_publish answers the version of each sheet it wrote', q1.p);
+  await republish(q1.slug, '<p>Un saut avec du pop.</p>');
+  const q1t2 = await at(q1.slug);
+  const qm = await gput('g1', 'strength', { terms: [term('pop', q1.slug, 'du pop')], passed: [{ slug: q1.slug, updated_at: q1t2 }] });
+  const qNo = await wput(q1.req, q1.a, 'strength', { terms: [], passed: [q1.slug] }, { usd: 0.1 });
+  ok(qm.ok && qNo.ok === false && qNo.error === 'bad_doc' && /checked: '[^']+' is missing/.test((qNo.problems || []).join(' '))
+     && JSON.stringify(await linked(q1.slug)) === '["pop"]' && await passAt(q1.slug) === q1t2,
+    'S1b Codex 3023: a worker pass without checked for a sheet of passed: bad_doc, the Mac\'s word and record kept', { qm, qNo });
+  const q2 = await gmake('<p>Un saut regulier.</p>');
+  const q2t1 = await at(q2.slug);
+  await republish(q2.slug, '<p>Un saut avec du pop.</p>');
+  const q2t2 = await at(q2.slug);
+  await gput('g1', 'strength', { terms: [term('pop', q2.slug, 'du pop')], passed: [{ slug: q2.slug, updated_at: q2t2 }] });
+  const qOk = await wput(q2.req, q2.a, 'strength', { terms: [term('regulier', q2.slug, 'saut regulier')], passed: [q2.slug], checked: [{ slug: q2.slug, updated_at: q2t1 }] }, { usd: 0.1 });
+  ok(qOk.ok && JSON.stringify(qOk.stale) === JSON.stringify([q2.slug]) && qOk.skipped === 1 && qOk.recorded === 0 && qOk.removed === 0
+     && await passAt(q2.slug) === q2t2 && JSON.stringify(await linked(q2.slug)) === '["pop"]',
+    'S1b Codex 3023: with checked at the version it read, the sheet is stale: nothing written, reconciled nor recorded', qOk);
+  const q6 = await gmake('<p>Un carve net.</p>');
+  const q6n = await wput(q6.req, q6.a, 'strength', { terms: [term('carve', q6.slug, 'Un carve')] }, { usd: 0.1 });
+  ok(q6n.error === 'bad_doc' && /checked: '[^']+' is missing/.test(q6n.problems.join(' ')) && !(await linked(q6.slug)).length,
+    'S1b Codex 3023: a sheet an item names, without its checked: bad_doc', q6n);
+
+  // 3002: the sheet deleted then made again under the same slug: not the sheet this publish wrote
+  const q3 = await gmake('<p>Une transition.</p>');
+  await su.query('delete from public.sheets where user_id = $1 and slug = $2', [G, q3.slug]);
+  await su.query(`insert into public.sheets (user_id, slug, theme, "group", title, html) values ($1, $2, 'strength', 'Legs', 'New', '<p>Une transition neuve.</p>')`, [G, q3.slug]);
+  const q3t = await at(q3.slug);
+  const q3w = await wput(q3.req, q3.a, 'strength', { terms: [term('transition', q3.slug, 'Une transition')], passed: [q3.slug], checked: [{ slug: q3.slug, updated_at: q3t }] }, { usd: 0.1 });
+  ok(q3w.error === 'bad_doc' && /that this publish wrote/.test(q3w.problems.join(' ')) && !(await linked(q3.slug)).length && !(await passAt(q3.slug)),
+    'S1b Codex 3002: a sheet deleted then made again under the same slug: bad_doc, nothing written nor recorded', q3w);
+
+  // 3201: --replace, the stored photo from A (stale), the file's photo from B (fresh): the stored one stays
+  await su.query(`update public.glossary_words set photo = $2 where user_id = $1 and term = 'aileron'`, [G, JSON.stringify({ slug: pA.slug, file: '01-a.jpg' })]);
+  // (the file's photo is B's card: a photo of B's published version, Codex 3197)
+  const bCard = (await su.query(`select thumbnail from public.sheets where user_id = $1 and slug = $2`, [G, pB.slug])).rows[0].thumbnail;
+  const ph2 = await gput('g1', 'strength', { replace: true, terms: [term('aileron', pB.slug, 'du lof ici', { forms: ['lof'], photo: { slug: pB.slug, file: bCard } })],
+    passed: [{ slug: pA.slug, updated_at: a0 }, { slug: pB.slug, updated_at: b0 }] });
+  const ail = await word('aileron');
+  ok(ph2.ok && ail.photo?.slug === pA.slug && ail.photo?.file === '01-a.jpg',
+    'S1b Codex 3201: --replace with A stale keeps A\'s stored photo over the photo the file gives from B', { ph2, ail });
+
+  // 3310: the glossary key of an attempt taken by a video attempt: never replayed nor charged
+  const q4 = await gmake('<p>Un bord.</p>');
+  const gid = (await su.query(`select md5('reelbook glossary ' || $1 || '/strength')::uuid::text g`, [q4.a])).rows[0].g;
+  const reqV = await addReq(G, 'https://www.tiktok.com/@g/video/' + uuid().slice(0, 8));
+  const cV = await worker('worker_claim', [gid, 300, []]);
+  const sV = 'kite-' + gid.slice(0, 8);
+  await worker('worker_publish_begin', [reqV, gid, [sV], 1000]);
+  const pV = await worker('worker_publish', [reqV, gid, doc(sV, { html: '<p>Une video.</p>' }), cost]);
+  const vRow = JSON.stringify(await ledgerOf(reqV));
+  const q4w = await wput(q4.req, q4.a, 'strength', { terms: [], passed: [q4.slug], checked: q4.p.sheets || [] }, { usd: 3 });
+  ok(cV.request?.id === reqV && pV.ok && q4w.ok === false && q4w.error === 'bad_attempt' && !q4w.replay && JSON.stringify(await ledgerOf(reqV)) === vRow
+     && !(await ledgerOf(q4.req)).some(x => x.kind === 'glossary'),
+    'S1b Codex 3310: a video row under the pass\'s key: bad_attempt, its answer never sent back, its cost untouched', { q4w, pV });
+
+  // 3338: notebooks the publish did not write in: refused with no cost, whatever the name; a lost window keeps one cost
+  const q5 = await gmake('<p>Un carve propre.</p>');
+  const r1 = await wput(q5.req, q5.a, 'yoga', { terms: [] }, { usd: 0.5 });
+  const r2 = await wput(q5.req, q5.a, 'nope-x', { terms: [] }, { usd: 0.5 });
+  ok(r1.error === 'bad_doc' && r2.error === 'bad_doc' && !(await ledgerOf(q5.req)).some(x => x.kind === 'glossary'),
+    'S1b Codex 3338: two wrong notebook names: bad_doc, no glossary row, no cost', { r1, r2 });
+  const reqD2 = await addReq(G, 'https://www.tiktok.com/@g/video/' + uuid().slice(0, 8));
+  const aD2 = uuid(); await worker('worker_claim', [aD2, 300, []]);
+  await su.query('delete from public.requests where id = $1', [reqD2]);
+  const d1 = await wput(reqD2, aD2, 'strength', { terms: [] }, { usd: 0.25 });
+  const d2 = await wput(reqD2, aD2, 'kitesurf', { terms: [] }, { usd: 0.25 });
+  const dRows = (await ledgerOf(reqD2)).filter(x => x.kind === 'glossary');
+  ok(d1.error === 'lease_lost' && d2.error === 'lease_lost' && dRows.length === 1 && dRows[0].u === 0.25,
+    'S1b Codex 3338: a lost window, its notebooks unknown: one cost kept whatever the names', { d1, d2, dRows });
+  await su.query('update public.request_claims set lease_until = null where request_id = $1', [reqD2]);
+
+  // 2979: 10 000 entries at most, and the refusal says what to do
+  const many = n => Array.from({ length: n }, (_, k) => ({ ...term('mot' + k, v1.slug, 'x'), sheets: [] }));
+  const t0 = Date.now();
+  const b1 = await gput('g1', 'kitesurf', { terms: many(10000) });
+  const ms = Date.now() - t0;
+  ok(b1.ok && b1.inserted === 10000 && ms < 8000, 'S1b Codex 2979: a file of 10 000 new entries (the old CLI took 2 000 and more) goes through, well within the 8 s of a signed-in call', { b1, ms });
+  const dup = await gput('g1', 'kitesurf', { terms: [...many(3), { ...term('MOT1', v1.slug, 'x'), sheets: [] }, { ...term('mot0', v1.slug, 'x'), sheets: [] }] });
+  ok(dup.error === 'bad_doc' && JSON.stringify(dup.problems) === JSON.stringify(['terms[3] « MOT1 »: same term and sense as terms[1]', 'terms[4] « mot0 »: same term and sense as terms[0]']),
+    'S1b: an entry with the term and sense of an earlier one (case ignored) is said with the earlier one\'s index', dup);
+  const b2 = await gput('g1', 'kitesurf', { terms: many(10001) });
+  ok(b2.error === 'bad_doc' && /10001 entries.*10 000 entries .*splits it itself, with or without --replace.*never one entry in two parts/.test(b2.problems[0]),
+    'S1b Codex 2979: 10 001 entries: refused, with what to do', b2);
+  await su.query(`delete from public.glossary_words where user_id = $1 and theme = 'kitesurf' and term like 'mot%'`, [G]);
+
+  // attention 2926: the SQL normalization against rb.py's _squash (Python's Unicode rules) on a French case with
+  // no-break spaces; the expected string is what rb.py's _squash gives (tests/rb-glossary.test.py checks the same)
+  // under the database's collation, and under "C" (a hosted database may have no Unicode rules: the function's input
+  // collation is the caller's, so "C" stands for it here)
+  const SQ = '  Le Bord\u00a0de\u202ffuite\u2009mord ÉTARQUER\u3000';
+  const sq = (await su.query('select public.p10_gl_squash($1) s, public.p10_gl_squash($1 collate "C") c, public.p10_gl_clean($1 collate "C") k', [SQ])).rows[0];
+  ok(sq.s === 'le bord de fuite mord étarquer' && sq.c === sq.s, 'S1b Codex 2926: the SQL normalization is rb.py\'s on no-break spaces and accented capitals, whatever the collation', sq);
+  ok(sq.k === 'Le Bord\u00a0de\u202ffuite\u2009mord ÉTARQUER', 'S1b Codex 2926: p10_gl_clean strips Unicode spaces as Python\'s strip(), whatever the collation', sq.k);
+  const nbsp = await gput('g1', 'strength', { terms: [term('bord de fuite', v2.slug, 'Le bord\u00a0de\u202ffuite mord'), term('Étarquer', v2.slug, 'ÉTARQUER la voile', { forms: ['étarquer'] })] });
+  ok(nbsp.ok, 'S1b Codex 2926: a quote with no-break spaces holds the form « bord de fuite »', nbsp);
+
+  // ---- 19d. Codex pass 3 (PR #161) --------------------------------------------------------------------------------
+  // 3228, 2938: this database is under "C" (made so at the top), where lower() leaves « É » and « Č » as they are; the
+  // keys and the forms are compared with ICU's lower case (und-x-icu), as rb.py's Python
+  const coll = (await su.query(`select datcollate c, lower('ÉČ') l, public.p10_gl_squash('La ČINKA') sq,
+       (select count(*)::int from pg_collation where collname = 'und-x-icu' and collprovider = 'i') icu
+     from pg_database where datname = current_database()`)).rows[0];
+  ok(coll.c === 'C' && coll.l === 'ÉČ' && coll.icu === 1 && coll.sq === 'la činka',
+    'S1b Codex 3228: the bench runs under "C" (lower() leaves É and Č), und-x-icu is there and p10_gl_squash uses it', coll);
+  const ec = await gmake('<p>Une étrave qui mord. La ČINKA du pied.</p>');
+  const ect = await at(ec.slug);
+  // an older rb.py wrote « Étrave » itself (a no-break space after it), as the account: the index runs as that role
+  await user('g1', `insert into public.glossary_words (user_id, theme, term, forms, definition, confidence, sheets)
+                    values ($1, 'strength', $2, '["Étrave"]', 'La proue.', 'sure', '[]')`, [G, 'Étrave ']);
+  const et = await gput('g1', 'strength', { terms: [term('étrave', ec.slug, 'Une étrave qui mord')], passed: [{ slug: ec.slug, updated_at: ect }] });
+  const etRows = (await su.query(`select term, sheets from public.glossary_words where user_id = $1 and theme = 'strength'
+                                    and public.p10_gl_key(term) = 'étrave'`, [G])).rows;
+  ok(et.ok && et.inserted === 0 && et.updated === 1 && etRows.length === 1 && etRows[0].sheets.length === 1,
+    'S1b Codex 3228: « Étrave\\u00a0 » stored, « étrave » sent under "C": the same entry, merged, one row', { et, etRows });
+  const etDup = await err(() => user('g1', `insert into public.glossary_words (user_id, theme, term, forms, definition, confidence)
+                                             values ($1, 'strength', 'ÉTRAVE', '[]', 'x', 'sure')`, [G]));
+  ok(/^23505 /.test(etDup || ''), 'S1b Codex 3228: an older rb.py inserting « ÉTRAVE » itself under "C": refused by the index (23505)', etDup);
+  const ck = await gput('g1', 'strength', { terms: [term('činka', ec.slug, 'La ČINKA du pied')] });
+  ok(ck.ok && ck.inserted === 1, 'S1b Codex 2938: the form « činka » in the quote « La ČINKA du pied » under "C": written', ck);
+  const ckDup = await gput('g1', 'strength', { terms: [term('ČINKA', ec.slug, 'ČINKA'), term('činka ', ec.slug, 'činka')] });
+  ok(ckDup.error === 'bad_doc' && /terms\[1\].*same term and sense as terms\[0\]/.test(ckDup.problems.join(' ')),
+    'S1b Codex 3228: « ČINKA » and « činka » in one file: the same word twice', ckDup);
+
+  // 3197: a word's photo is a file of its sheet's published version, its html or its card; else bad_doc
+  await su.query(`insert into public.sheets (user_id, slug, theme, "group", title, html, thumbnail) values ($1, 'ph-sheet', 'strength', 'Legs', 'Ph',
+     '<p>Le pied avant.</p><figure><img src="img/02-new.jpg" alt="Le pied"></figure>', 'img/thumb.jpg')`, [G]);
+  const phOld = await gput('g1', 'strength', { terms: [term('pied', 'ph-sheet', 'Le pied avant', { photo: { slug: 'ph-sheet', file: 'img/01-old.jpg' } })] });
+  ok(phOld.error === 'bad_doc' && /'01-old\.jpg' is not a photo of the published version of sheet 'ph-sheet'/.test(phOld.problems.join(' ')) && !(await word('pied')),
+    'S1b Codex 3197: an old photo left in the sheet\'s folder, out of its html: bad_doc, nothing written', phOld);
+  const phNew = await gput('g1', 'strength', { terms: [term('pied', 'ph-sheet', 'Le pied avant', { photo: { slug: 'ph-sheet', file: 'img/02-new.jpg' } })] });
+  ok(phNew.ok && (await word('pied')).photo?.file === '02-new.jpg', 'S1b Codex 3197: a photo its html shows: written', phNew);
+  const phCard = await gput('g1', 'strength', { replace: true, terms: [term('pied', 'ph-sheet', 'Le pied avant', { photo: { slug: 'ph-sheet', file: 'thumb.jpg' } })] });
+  ok(phCard.ok && (await word('pied')).photo?.file === 'thumb.jpg', 'S1b Codex 3197: its card (thumbnail): written', phCard);
+
+  // 3373: a worker's pass refused for its file (too large, or wrong) keeps nothing: the corrected pass of the same
+  // attempt and notebook is read; its cost is kept once, with the pass accepted
+  const rf = await gmake('<p>Un largue rapide.</p>');
+  const rft = await at(rf.slug);
+  const rfBig = await wput(rf.req, rf.a, 'strength', { terms: many(10001) }, { usd: 0.2 });
+  const rfBad = await wput(rf.req, rf.a, 'strength', { terms: [term('largue', rf.slug, 'Un largue', { photo: { slug: rf.slug, file: 'img/zz-old.jpg' } })],
+    passed: [rf.slug], checked: [{ slug: rf.slug, updated_at: rft }] }, { usd: 0.2 });
+  const rfRows0 = (await ledgerOf(rf.req)).filter(r => r.kind === 'glossary');
+  const rfOk = await wput(rf.req, rf.a, 'strength', { terms: [term('largue', rf.slug, 'Un largue')], passed: [rf.slug], checked: [{ slug: rf.slug, updated_at: rft }] }, { usd: 0.2 });
+  const rfRe = await wput(rf.req, rf.a, 'strength', { terms: [] }, { usd: 0.2 });
+  const rfRows = (await ledgerOf(rf.req)).filter(r => r.kind === 'glossary');
+  ok(rfBig.error === 'bad_doc' && rfBad.error === 'bad_doc' && /not a photo of the published version/.test(rfBad.problems.join(' ')) && rfRows0.length === 0
+     && rfOk.ok && rfOk.inserted === 1 && rfOk.recorded === 1 && rfRe.replay === true && rfRe.inserted === 1
+     && rfRows.length === 1 && rfRows[0].u === 0.2 && rfRows[0].outcome === 'published',
+    'S1b Codex 3373: too large, then wrong (bad_doc, no row, no cost), then the corrected pass of the same attempt: written, its cost once, replayed after',
+    { rfBig: rfBig.error, rfBad, rfRows0, rfOk, rfRe, rfRows });
+
+  // attention (run.mjs:1386): 10 000 entries, each already on 10 sheets of 200 and given again on 10 (5 of them new),
+  // every sheet in "passed" and "checked" (200 reconciled): the merge of the item lists and the reconciliation, timed
+  await su.query(`insert into public.user_themes (user_id, id, title) values ($1, 'perf', 'Perf')`, [G]);
+  await su.query(`insert into public.sheets (user_id, slug, theme, "group", title, html)
+                  select $1, 'pf-' || n, 'perf', 'G', 'P' || n, '<p>x</p>' from generate_series(0, 199) n`, [G]);
+  await su.query(`insert into public.glossary_words (user_id, theme, term, forms, definition, confidence, sheets)
+     select $1, 'perf', 'mot' || k, jsonb_build_array('mot' || k), 'A word.', 'sure',
+            (select jsonb_agg(jsonb_build_object('slug', 'pf-' || ((k + j) % 200), 'quote', 'le mot' || k || ' ici', 'where', 'text') order by j)
+               from generate_series(0, 9) j)
+       from generate_series(0, 9999) k`, [G]);
+  const pfAt = (await su.query(`select slug, to_jsonb(updated_at) #>> '{}' t from public.sheets where user_id = $1 and theme = 'perf' order by slug`, [G])).rows;
+  const pfDoc = { terms: Array.from({ length: 10000 }, (_, k) => ({ term: 'mot' + k, sense: null, forms: ['mot' + k], definition: 'A word.', confidence: 'sure',
+      sheets: Array.from({ length: 10 }, (_, j) => ({ slug: 'pf-' + ((k + 5 + j) % 200), quote: 'le mot' + k + ' là', where: 'text' })) })),
+    passed: pfAt.map(r => ({ slug: r.slug, updated_at: r.t })), checked: pfAt.map(r => ({ slug: r.slug, updated_at: r.t })) };
+  const pt0 = Date.now();
+  const pf = await gput('g1', 'perf', pfDoc);
+  const pms = Date.now() - pt0;
+  const pfOne = (await su.query(`select sheets from public.glossary_words where user_id = $1 and theme = 'perf' and term = 'mot0'`, [G])).rows[0].sheets;
+  console.log(`     perf: 10 000 entries × 10 items over 10 000 stored × 10 items, 200 sheets reconciled: ${pms} ms`);
+  ok(pf.ok && pf.updated === 10000 && pf.removed === 50000 && pf.recorded === 200 && pfOne.length === 10
+     && JSON.stringify(pfOne.map(i => i.slug)) === JSON.stringify(Array.from({ length: 10 }, (_, j) => 'pf-' + (5 + j))) && pms < 8000,
+    'S1b Codex attention 1386: 10 000 entries already on 10 sheets each, merged with 10 items each (5 new), 200 sheets reconciled, within the 8 s of a signed-in call',
+    { pf, pms, pfOne: pfOne.map(i => i.slug) });
+  await su.query(`delete from public.glossary_words where user_id = $1 and theme = 'perf'`, [G]);
+  await su.query(`delete from public.glossary_passes where user_id = $1 and theme = 'perf'`, [G]);
+  await su.query(`delete from public.sheets where user_id = $1 and theme = 'perf'`, [G]);
+
+  // the file replayed three times over the glossary data: nothing moves, both functions still answer
+  const snap = JSON.stringify(await words());
+  for (let n = 1; n <= 3; n++) await su.query(schema);
+  ok(JSON.stringify(await words()) === snap, 'S1b: schema.sql replayed 3 times over the glossary: the entries untouched');
+  const s1rr = await wput(v1.req, v1.a, 'strength', { terms: [] });
+  ok(s1rr.replay === true && s1rr.inserted === 1, 'S1b after the replays: the worker\'s answer still replayed', s1rr);
+  const m3 = await gput('g1', 'strength', { terms: [] });
+  ok(m3.ok === true && m3.inserted === 0, 'S1b after the replays: glossary_put still answers the account', m3);
+  await su.query(`update public.worker_settings set paused = true`);
+  }
+
   // ---- 15. the role's rights -------------------------------------------------------------------------------------
   const direct = (await su.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and exists (select 1 from aclexplode(p.proacl) a where a.grantee = 'reelbook_worker'::regrole and a.privilege_type = 'EXECUTE') order by 1`)).rows.map(r => r.proname);
-  ok(JSON.stringify(direct) === JSON.stringify(['worker_add_theme', 'worker_claim', 'worker_heartbeat', 'worker_holds', 'worker_may_write', 'worker_publish', 'worker_publish_begin', 'worker_settle']),
-    'reelbook_worker: EXECUTE granted on the eight worker_* functions only', direct);
+  ok(JSON.stringify(direct) === JSON.stringify(['worker_add_theme', 'worker_claim', 'worker_glossary_put', 'worker_heartbeat', 'worker_holds', 'worker_may_write', 'worker_publish', 'worker_publish_begin', 'worker_settle']),
+    'reelbook_worker: EXECUTE granted on the nine worker_* functions only (S1b: worker_glossary_put)', direct);
   const anonExec = (await su.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname = 'public' and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback'))
-       and (has_function_privilege('anon', p.oid, 'EXECUTE') or has_function_privilege('service_role', p.oid, 'EXECUTE'))`)).rows.map(r => r.proname);
-  ok(anonExec.length === 0, 'anon and service_role execute none of the new functions (hosted default privileges revoked)', anonExec);
+     where n.nspname = 'public' and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback', 'glossary_put'))
+       and (has_function_privilege('anon', p.oid, 'EXECUTE') or has_function_privilege('service_role', p.oid, 'EXECUTE'))
+     order by 1`)).rows.map(r => r.proname);
+  // but the three of the glossary's unique index (S1b, Codex 3228): every role that writes glossary_words runs them
+  ok(JSON.stringify(anonExec) === JSON.stringify(['p10_gl_clean', 'p10_gl_key', 'p10_gl_lower']),
+    'anon and service_role execute none of the new functions (hosted default privileges revoked), service_role only the glossary index\'s three', anonExec);
+  const keyExec = (await su.query(`select p.proname, has_function_privilege('anon', p.oid, 'EXECUTE') a, has_function_privilege('authenticated', p.oid, 'EXECUTE') u,
+       has_function_privilege('service_role', p.oid, 'EXECUTE') s from pg_proc p where p.pronamespace = 'public'::regnamespace
+       and p.proname in ('p10_gl_clean', 'p10_gl_key', 'p10_gl_lower')`)).rows;
+  ok(keyExec.length === 3 && keyExec.every(r => !r.a && r.u && r.s), 'S1b: the glossary index\'s functions: authenticated and service_role (who write the table), not anon', keyExec);
   const tbl = (await su.query(`select c.relname, has_table_privilege('authenticated', c.oid, 'SELECT') a, has_table_privilege('anon', c.oid, 'SELECT') b, c.relrowsecurity rls
      from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('worker_keys', 'request_claims', 'processing_ledger', 'feedback', 'worker_settings', 'worker_slugs')`)).rows;
   ok(tbl.length === 6 && tbl.every(t => !t.a && !t.b && t.rls), 'the six new tables: RLS on, no select for anon or authenticated', tbl);
@@ -1082,8 +1534,8 @@ try {
     try { await svc.query('select * from public.worker_keys'); return 'read'; } catch (e) { return e.code; } finally { await svc.query('rollback'); } })();
   ok(svcRead === '42501', 'B18 (1774): service_role reading worker_keys: 42501', svcRead);
   const sd = (await su.query(`select p.proname, p.prosecdef, p.proconfig from pg_proc p where p.pronamespace = 'public'::regnamespace
-     and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback'))`)).rows;
-  ok(sd.length === 37 && sd.every(f => f.prosecdef && (f.proconfig || []).includes('search_path=""')), 'all 37 new functions: security definer, search_path empty', sd.filter(f => !f.prosecdef || !(f.proconfig || []).includes('search_path=""')).map(f => f.proname).concat([sd.length]));
+     and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback', 'glossary_put'))`)).rows;
+  ok(sd.length === 45 && sd.every(f => f.prosecdef && (f.proconfig || []).includes('search_path=""')), 'all 45 new functions (S1b: eight more): security definer, search_path empty', sd.filter(f => !f.prosecdef || !(f.proconfig || []).includes('search_path=""')).map(f => f.proname).concat([sd.length]));
   const mem = (await su.query(`select pg_has_role('authenticator', 'reelbook_worker', 'member') a, pg_has_role('reelbook_worker', 'anon', 'member') b,
      (select rolcanlogin from pg_roles where rolname = 'reelbook_worker') l`)).rows[0];
   ok(mem.a && mem.b && !mem.l, 'role: nologin, granted to authenticator, member of anon', mem);

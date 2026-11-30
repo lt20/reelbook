@@ -4,6 +4,8 @@ P11 G2a: which sheets the pass has read (table glossary_passes): `put` records t
 and `pending` say what is left: the republished sheet, the sheet without any word, a backend without that table.
 P11 G2b (Codex pass 1): `put` reconciles the sheets of "passed": a word the file no longer gives for a sheet read again
 is taken off that sheet.
+P10 S1b: on a backend with glossary_put, `put` sends the whole file in one call (class PutInOnePiece); without it, the
+requests above, with no message.
 
 No network: rb.session / rb.rest are replaced by an in-memory backend that records every call. Every sheet and word
 below is made up. Run: python3 -I tests/rb-glossary.test.py
@@ -22,6 +24,7 @@ T0 = "2026-01-01T00:00:00+00:00"   # updated_at as PostgREST prints it: a `+` an
 NO_PASSES_TABLE = '{"code":"PGRST205","message":"Could not find the table \'public.glossary_passes\' in the schema cache"}'
 T1 = "2026-02-01T08:30:00.5+00:00"         # sheets.updated_at as PostgREST prints it (trailing zeros dropped)
 T2 = "2026-03-01T09:00:00.123456+00:00"    # the same sheet, published again
+NO_FUNCTION = '{"code":"PGRST202","message":"Could not find the function public.glossary_put(p_doc, p_theme) in the schema cache"}'
 NO_FAMILY = '{"code":"42703","message":"column user_themes.family does not exist"}'
 
 THEMES = [
@@ -83,8 +86,11 @@ def when(v):
 
 class Backend:
     """What PostgREST would answer for the three tables the command reads and the one it writes."""
-    def __init__(self, words=(), table=True, themes=THEMES, sheets=SHEETS, family_column=True, passes=(), passes_table=True):
+    def __init__(self, words=(), table=True, themes=THEMES, sheets=SHEETS, family_column=True, passes=(), passes_table=True, rpc=None):
         self.words, self.table, self.themes, self.sheets = [dict({"updated_at": T0}, **w) for w in words], table, themes, sheets
+        # P10 S1b: glossary_put. None: a backend without the function (PostgREST 404, PGRST202), `put` writes as before;
+        # otherwise rpc(body) answers for the function. Its calls are kept apart (rpc_calls), so `calls` stays the rest.
+        self.rpc, self.rpc_calls = rpc, []
         self.passes, self.passes_table = [dict(p) for p in passes], passes_table   # glossary_passes (P11 G2a)
         self.family_column, self.calls, self.clock = family_column, [], 0
         # before_write(method, data): what another command does between this one's reading and its write landing
@@ -101,6 +107,13 @@ class Backend:
 
     def rest(self, cfg, method, path, data=None, prefer=None, params=None, tolerate=()):
         params = dict(params or {})
+        if path == "rpc/glossary_put":
+            assert method == "POST" and sorted(data) == ["p_doc", "p_theme"], (method, data)
+            self.rpc_calls.append(copy.deepcopy(data))
+            if self.rpc is None:
+                if 404 in tolerate: raise rb.RbHTTPError(404, NO_FUNCTION)
+                raise AssertionError("glossary_put called without tolerating its absence")
+            return self.rpc(data)
         self.calls.append((method, path, params, copy.deepcopy(data)))
         eq = lambda col: params[col].split(".", 1)[1] if params.get(col, "").startswith("eq.") else None
         gt = lambda col: params[col].split(".", 1)[1] if params.get(col, "").startswith("gt.") else None
@@ -1447,6 +1460,290 @@ class Command(Case):
                           ("rest", "(cfg, method, path, data=None, prefer=None, params=None, tolerate=())"),
                           ("library_notebooks", "(path=None)"), ("library_profiles", "(path=None)"), ("search_text", "(html)")):
             self.assertEqual(str(inspect.signature(real.get(name) or getattr(rb, name))), sig, name)
+
+
+class PutInOnePiece(Case):
+    """P10 S1b: a backend with glossary_put gets the whole file in one call (its own transaction); one without it gets
+    the requests of G1/G2a/G2b, with no message (PostgREST 404, PGRST202)."""
+    def answer(self, **over):
+        a = {"ok": True, "inserted": 1, "updated": 0, "unchanged": 0, "skipped": 0, "removed": 0, "stale": [], "recorded": 0, "kept": 0}
+        a.update(over)
+        return lambda body: a
+
+    def test_without_the_function_the_requests_of_before_and_no_message(self):
+        b = Backend()
+        out, err, code = self.put([entry()], backend=b, passed=[{"slug": "kite-jump", "updated_at": T1}])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(b.rpc_calls), 1, "the function is tried once")
+        self.assertTrue(any(c[:2] == ("POST", "glossary_words") for c in b.writes()), "then the entries are written as before")
+        self.assertNotIn("glossary_put", out + err)
+        self.assertIn("glossary kitesurf: 1 inserted, 0 updated, 0 unchanged", out)
+
+    def test_with_the_function_one_call_and_no_other_write(self):
+        b = Backend(rpc=self.answer(inserted=1, updated=2, unchanged=3, removed=4, recorded=2))
+        out, err, code = self.put([entry()], backend=b, passed=[{"slug": "kite-jump", "updated_at": T1}, "kite-water-start"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(b.writes(), [], "nothing but the function writes")
+        body = b.rpc_calls[0]
+        self.assertEqual(body["p_theme"], "kitesurf")
+        self.assertEqual(body["p_doc"]["notebook"], "kitesurf")
+        self.assertEqual(body["p_doc"]["terms"], [entry()], "the entries as the file gives them: the function makes them as _glossary_row does")
+        # a plain slug carries the date the checks read: the function compares it under the sheet's lock
+        self.assertEqual(body["p_doc"]["passed"], [{"slug": "kite-jump", "updated_at": T1}, {"slug": "kite-water-start", "updated_at": T1}])
+        self.assertNotIn("replace", body["p_doc"])
+        self.assertEqual(out.splitlines(), ["glossary kitesurf: 1 inserted, 2 updated, 3 unchanged, 4 associations removed (sheets read again)",
+                                            "glossary kitesurf: 2 sheets recorded as read"])
+
+    def test_replace_and_no_passed(self):
+        b = Backend(rpc=self.answer(inserted=0, updated=1))
+        out, err, code = self.put([entry()], "--replace", backend=b)
+        self.assertEqual(code, 0, err)
+        doc = b.rpc_calls[0]["p_doc"]
+        self.assertIs(doc["replace"], True)
+        self.assertNotIn("passed", doc, "without passed: nothing to reconcile nor record, as before")
+        self.assertEqual(out.splitlines(), ["glossary kitesurf: 0 inserted, 1 updated, 0 unchanged"])
+
+    def test_a_sheet_published_again_meanwhile_is_said(self):
+        b = Backend(rpc=self.answer(inserted=0, skipped=1, stale=["kite-jump"], recorded=1, kept=1))
+        out, err, code = self.put([entry()], backend=b, passed=[{"slug": "kite-jump", "updated_at": T1}, {"slug": "kite-water-start", "updated_at": T1}])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines(), [
+            "glossary kitesurf: 0 inserted, 0 updated, 0 unchanged, 1 sheet published again meanwhile (not reconciled, not recorded as read), "
+            "1 entry skipped (only for sheets published again)",
+            "glossary kitesurf: 1 sheet recorded as read, 1 left as recorded (a later version was read meanwhile)"])
+
+    def test_the_function_refuses_nothing_written(self):
+        b = Backend(rpc=lambda body: {"ok": False, "error": "bad_merge", "problems": ["« border »: the quote already stored for sheet 'x' holds none of the forms"]})
+        out, err, code = self.put([entry()], backend=b)
+        self.assertEqual(code, 1)
+        self.assertIn("rb: « border »: the quote already stored for sheet 'x'", err)
+        self.assertIn("1 problem(s), nothing written", err)
+        self.assertEqual(b.writes(), [])
+
+    def test_busy_says_to_run_again(self):
+        b = Backend(rpc=lambda body: {"ok": False, "error": "busy", "problems": ["another command wrote the same word meanwhile: call again"]})
+        out, err, code = self.put([entry()], backend=b)
+        self.assertEqual(code, 1)
+        self.assertIn("nothing written; run this again", err)
+
+    def test_the_checks_here_come_first_the_function_is_not_called(self):
+        b = Backend(rpc=self.answer())
+        out, err, code = self.put([entry(sheets=[{"slug": "kite-jump", "quote": "not in the sheet border", "where": "text"}])], backend=b)
+        self.assertEqual(code, 1)
+        self.assertIn("is not found in the text of sheet 'kite-jump'", err)
+        self.assertEqual(b.rpc_calls, [], "the quotes need the HTML parser: checked here, before the call")
+
+    def test_another_error_of_the_backend_stops(self):
+        def boom(body): raise rb.RbHTTPError(400, '{"code":"22P02","message":"invalid input syntax for type json"}')
+        out, err, code = self.put([entry()], backend=Backend(rpc=boom))
+        self.assertEqual(code, 1)
+        self.assertIn("rpc/glossary_put", err)
+
+    def test_an_unexpected_answer_stops(self):
+        out, err, code = self.put([entry()], backend=Backend(rpc=lambda body: None))
+        self.assertEqual(code, 1)
+        self.assertIn("unexpected answer", err)
+
+
+class CodexPass1On161(Case):
+    """Codex pass 1 on #161: the quotes of a sheet published again since the pass read it are not checked against its
+    new text (the function skips that sheet), the versions the quotes were checked on go with the file even without
+    "passed", and only the absence of glossary_put itself (PGRST202 naming it) sends `put` back to its old requests."""
+    ok_answer = staticmethod(lambda body: {"ok": True, "inserted": 1, "updated": 0, "unchanged": 0, "skipped": 0, "removed": 0,
+                                           "stale": ["kite-jump"], "recorded": 1, "kept": 0})
+    OLD_QUOTE = {"slug": "kite-jump", "quote": "border sur le vieux texte", "where": "text"}   # in the text the pass read, not in T1's
+    FRESH = {"slug": "kite-water-start", "quote": "il faut border la barre doucement", "where": "text"}
+    PASSED = [{"slug": "kite-jump", "updated_at": T0}, {"slug": "kite-water-start", "updated_at": T1}]   # kite-jump is at T1 now
+
+    def test_a_stale_sheet_is_not_checked_against_its_new_text_the_fresh_one_is_written(self):
+        b = Backend(rpc=self.ok_answer)
+        out, err, code = self.put([entry(sheets=[self.OLD_QUOTE, self.FRESH])], backend=b, passed=self.PASSED)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(b.rpc_calls), 1, "the file goes to the function, which skips the stale sheet")
+        self.assertEqual(b.rpc_calls[0]["p_doc"]["checked"], [{"slug": "kite-water-start", "updated_at": T1}],
+                         "the stale sheet's quotes were not checked here: it is not in checked")
+
+    def test_a_fresh_sheet_is_still_checked(self):
+        b = Backend(rpc=self.ok_answer)
+        bad = dict(self.FRESH, quote="border pas dans ce texte")
+        out, err, code = self.put([entry(sheets=[self.OLD_QUOTE, bad])], backend=b, passed=self.PASSED)
+        self.assertEqual(code, 1)
+        self.assertIn("is not found in the text of sheet 'kite-water-start'", err)
+        self.assertNotIn("'kite-jump'", err)
+        self.assertEqual(b.rpc_calls, [])
+
+    def test_without_the_function_a_stale_quote_still_stops_before_any_write(self):
+        b = Backend()   # no glossary_put: the old requests would write the stale sheet's item, so it is refused as before
+        out, err, code = self.put([entry(sheets=[self.OLD_QUOTE, self.FRESH])], backend=b, passed=self.PASSED)
+        self.assertEqual(code, 1)
+        self.assertIn("is not found in the text of sheet 'kite-jump'", err)
+        self.assertEqual(b.writes(), [])
+
+    def test_the_checked_versions_go_with_the_file_even_without_passed(self):
+        b = Backend(rpc=self.ok_answer)
+        out, err, code = self.put([entry()], backend=b)
+        self.assertEqual(code, 0, err)
+        doc = b.rpc_calls[0]["p_doc"]
+        self.assertNotIn("passed", doc)
+        self.assertEqual(doc["checked"], [{"slug": "kite-jump", "updated_at": T1}, {"slug": "kite-water-start", "updated_at": T1}],
+                         "every sheet an item or the photo names, with the date of the text its quotes were checked on")
+
+    def test_another_404_stops_before_any_write(self):
+        for body in ('{"code":"PGRST125","message":"Invalid path specified in request URL"}',
+                     '{"code":"PGRST202","message":"Could not find the function public.glossary_get(p_theme) in the schema cache"}',
+                     '<html>404 Not Found</html>'):
+            def gone(_, body=body): raise rb.RbHTTPError(404, body)
+            b = Backend(rpc=gone)
+            out, err, code = self.put([entry()], backend=b, passed=[{"slug": "kite-jump", "updated_at": T1}])
+            self.assertEqual(code, 1, body)
+            self.assertIn("rpc/glossary_put", err)
+            self.assertEqual(b.writes(), [], body)
+
+    def test_pgrst202_naming_glossary_put_falls_back(self):
+        b = Backend()
+        out, err, code = self.put([entry()], backend=b)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(any(c[:2] == ("POST", "glossary_words") for c in b.writes()))
+
+
+class CodexPass2On161(unittest.TestCase):
+    """Codex pass 2 on #161: a long PostgREST error is read whole (only the text shown is cut), only glossary_put itself
+    sends `put` back to its old requests, and the normalization the SQL side spells out is rb.py's."""
+    LONG = json.dumps({"code": "PGRST202", "details": "Searched for the function public.glossary_put with parameters p_doc, "
+                       "p_theme or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache. " * 3,
+                       "hint": "Perhaps you meant to call the function public.worker_glossary_put", "message":
+                       "Could not find the function public.glossary_put(p_doc, p_theme) in the schema cache"})
+
+    def http_error(self, code, body):
+        import urllib.error, urllib.request
+        made = []
+        def urlopen(req, timeout=None):
+            made.append(urllib.error.HTTPError(req.full_url, code, "error", {}, io.BytesIO(body.encode())))
+            raise made[-1]
+        old = urllib.request.urlopen
+        urllib.request.urlopen = urlopen
+        try:
+            with self.assertRaises(rb.RbHTTPError) as cm:
+                rb.http("POST", "https://x.example/rest/v1/rpc/glossary_put", data={}, tolerate=(404,))
+        finally:
+            urllib.request.urlopen = old
+            for e in made: e.close()
+        return cm.exception
+
+    def test_a_long_pgrst202_is_read_whole_and_falls_back(self):
+        self.assertGreater(len(self.LONG), 400)
+        e = self.http_error(404, self.LONG)
+        self.assertEqual(e.body, self.LONG, "the whole answer, to read")
+        self.assertLessEqual(len(str(e)), 405, "the text shown stays short")
+        self.assertTrue(rb._no_glossary_put(e.body))
+
+    def test_only_glossary_put_itself_falls_back(self):
+        for name, back in (("public.glossary_put(p_doc, p_theme)", True), ("glossary_put", True),
+                           ("public.worker_glossary_put(p_attempt, p_cost, p_doc, p_request, p_theme)", False),
+                           ("public.glossary_put_old(p_doc)", False), ("public.my_glossary_put(p_doc)", False)):
+            body = json.dumps({"code": "PGRST202", "message": f"Could not find the function {name} in the schema cache"})
+            self.assertIs(rb._no_glossary_put(body), back, name)
+
+    def test_the_normalization_the_sql_side_spells_out(self):
+        # supabase/schema.sql p10_gl_squash and p10_gl_clean give the same (tests/sql/p10-worker/run.mjs, Codex 2926)
+        sq = "  Le Bord" + chr(0xa0) + "de" + chr(0x202f) + "fuite" + chr(0x2009) + "mord ÉTARQUER" + chr(0x3000)
+        self.assertEqual(rb._squash(sq), "le bord de fuite mord étarquer")
+        self.assertEqual(sq.strip(), "Le Bord" + chr(0xa0) + "de" + chr(0x202f) + "fuite" + chr(0x2009) + "mord ÉTARQUER")
+        self.assertIn(rb._squash("bord de fuite"), rb._squash("Le bord" + chr(0xa0) + "de" + chr(0x202f) + "fuite mord"))
+
+
+
+class CodexPass3On161(Case):
+    """P10 S1b, Codex pass 3 on #161 (3001): a file larger than one glossary_put is sent in parts of whole groups, with
+    or without --replace, so that no part takes another's associations off an entry; and the keys compared as the SQL
+    side's ICU lower case (3228, 2938)."""
+    def setUp(self):
+        super().setUp()
+        self._max = rb.GLOSSARY_PUT_MAX
+
+    def tearDown(self):
+        rb.GLOSSARY_PUT_MAX = self._max
+        super().tearDown()
+
+    def answer(self, body):
+        return {"ok": True, "inserted": len(body["p_doc"]["terms"]), "updated": 0, "unchanged": 0, "skipped": 0, "removed": 1,
+                "stale": [], "recorded": len(body["p_doc"].get("passed") or []), "kept": 0}
+
+    def three_words(self):
+        # « border » on both sheets, « choquer » on the beach start, « crantage » on the jump: one group of two sheets
+        return [entry(),
+                entry(term="choquer", forms=["choquer"], photo=None, related=[],
+                      sheets=[{"slug": "kite-water-start", "quote": "puis choquer dès que", "where": "text"}]),
+                entry(term="crantage", forms=["crantage"], photo={"slug": "kite-jump", "file": "01-crantage.jpg"}, related=[],
+                      sheets=[{"slug": "kite-jump", "quote": "garder le crantage", "where": "text"}])]
+
+    def test_an_entry_on_two_sheets_is_never_split_with_replace(self):
+        # the scenario: one word on sheets A and B, a file too large; split by sheet, the second `put --replace` took A's
+        # item off the word. Now the parts are whole groups: the word and both its sheets in one part
+        rb.GLOSSARY_PUT_MAX = (1, 10**9)   # one entry per part: the group of the three words cannot be cut
+        b = Backend(rpc=self.answer)
+        out, err, code = self.put(self.three_words(), "--replace", backend=b, passed=["kite-jump", "kite-water-start"])
+        self.assertEqual(code, 1)
+        self.assertIn("one group of entries linked by the sheets they share does not fit in one either; nothing written", err)
+        self.assertEqual(b.rpc_calls, [], "nothing sent")
+
+    def test_independent_groups_go_in_parts_each_with_its_own_sheets(self):
+        rb.GLOSSARY_PUT_MAX = (2, 10**9)
+        terms = [entry(term="choquer", forms=["choquer"], photo=None, related=[],
+                       sheets=[{"slug": "kite-water-start", "quote": "puis choquer dès que", "where": "text"}]),
+                 entry(term="crantage", forms=["crantage"], photo={"slug": "kite-jump", "file": "01-crantage.jpg"}, related=[],
+                       sheets=[{"slug": "kite-jump", "quote": "garder le crantage", "where": "text"}]),
+                 entry(term="Border", sense=None, forms=["border"], photo=None, related=[],
+                       sheets=[{"slug": "kite-water-start", "quote": "il faut border la barre doucement", "where": "text"}]),
+                 entry(term="sauter", forms=["sauter"], photo=None, related=[],
+                       sheets=[{"slug": "kite-jump", "quote": "Avant de sauter", "where": "text"}])]
+        b = Backend(rpc=self.answer)
+        out, err, code = self.put(terms, "--replace", backend=b, passed=["kite-jump", "kite-water-start"])
+        self.assertEqual(code, 0, err)
+        docs = [c["p_doc"] for c in b.rpc_calls]
+        self.assertEqual([[e["term"] for e in d["terms"]] for d in docs], [["choquer", "Border"], ["crantage", "sauter"]],
+                         "each sheet with every entry that names it, in the file's order")
+        self.assertEqual([[p["slug"] for p in d["passed"]] for d in docs], [["kite-water-start"], ["kite-jump"]],
+                         "each part reconciles and records only its own sheets")
+        self.assertEqual([[c["slug"] for c in d["checked"]] for d in docs], [["kite-water-start"], ["kite-jump"]])
+        self.assertTrue(all(d["replace"] is True for d in docs))
+        self.assertEqual(out.splitlines()[0], "glossary kitesurf: larger than one put takes: written in 2 parts of whole groups")
+        self.assertIn("glossary kitesurf: 4 inserted, 0 updated, 0 unchanged, 2 associations removed (sheets read again)", out)
+        self.assertIn("glossary kitesurf: 2 sheets recorded as read", out)
+
+    def test_the_same_word_twice_in_case_stays_together(self):
+        # two entries with one key (refused by the checks anyway) never land in two parts
+        lots = rb._glossary_lots("kitesurf", [{"term": "Étrave", "sheets": []}, {"term": "x", "sheets": []}, {"term": "étrave ", "sheets": []}],
+                                 None, {}, False, {}, limit=(2, 10**9))
+        self.assertEqual([[e["term"] for e in d["terms"]] for d in lots], [["Étrave", "étrave "], ["x"]])
+
+    def test_a_part_that_fails_says_what_is_written(self):
+        rb.GLOSSARY_PUT_MAX = (1, 10**9)
+        calls = []
+        def rpc(body):
+            calls.append(body)
+            return self.answer(body) if len(calls) == 1 else {"ok": False, "error": "bad_doc", "problems": ["terms[0]: wrong"]}
+        terms = [entry(term="choquer", forms=["choquer"], photo=None, related=[],
+                       sheets=[{"slug": "kite-water-start", "quote": "puis choquer dès que", "where": "text"}]),
+                 entry(term="sauter", forms=["sauter"], photo=None, related=[],
+                       sheets=[{"slug": "kite-jump", "quote": "Avant de sauter", "where": "text"}])]
+        out, err, code = self.put(terms, backend=Backend(rpc=rpc), passed=["kite-jump", "kite-water-start"])
+        self.assertEqual(code, 1)
+        self.assertIn("1 problem(s), nothing written by part 2 of 2 (part 1 written)", err)
+
+    def test_the_byte_limit_splits_too(self):
+        rb.GLOSSARY_PUT_MAX = (10000, 1200)
+        terms = [entry(term=f"w{k}", forms=[f"w{k}"], photo=None, related=[], sheets=[]) for k in range(6)]
+        lots = rb._glossary_lots("kitesurf", terms, None, {}, False, {})
+        self.assertGreater(len(lots), 1)
+        self.assertTrue(all(rb._glossary_fits(d) for d in lots), [len(json.dumps(d, ensure_ascii=False)) for d in lots])
+        self.assertEqual([e["term"] for d in lots for e in d["terms"]], [f"w{k}" for k in range(6)])
+
+    def test_the_keys_as_the_sql_side_compares_them(self):
+        # supabase/schema.sql p10_gl_key: Python's strip(), then ICU's lower case (run.mjs checks the same under "C")
+        self.assertEqual(rb._glossary_key({"term": "ÉTRAVE" + chr(0xa0), "sense": None}), ("étrave", ""))
+        self.assertEqual(rb._glossary_key({"term": "ČINKA", "sense": " Le Pied "}), ("činka", "le pied"))
+        self.assertIn(rb._squash("činka"), rb._squash("La ČINKA du pied"))
 
 
 if __name__ == "__main__":

@@ -122,7 +122,23 @@
                                 "<slug>" (a manual call) records the sheet's current updated_at. A backend that
                                 does not record the passes yet: the entries are written, one
                                 line says the passes are not recorded, exit 0. Without "passed": nothing is
-                                recorded and no association is removed (the file only adds)
+                                recorded and no association is removed (the file only adds).
+                                A backend with glossary_put (supabase/schema.sql, P10 S1b) does all of the writes
+                                above in one transaction, after the same checks here: each sheet of "passed" is
+                                locked and its date compared there, so a sheet published again meanwhile gets none
+                                of the file's associations, is neither reconciled nor recorded (the first line says
+                                how many), and the gap described above is closed. The quotes of such a sheet are
+                                not checked against its new text; the date of the text every other sheet's quotes
+                                were checked on goes too ("checked"), with or without "passed". Without it (a 404
+                                PGRST202 naming glossary_put; any other error stops): the requests above.
+                                A file larger than one call takes (10 000 entries, 16 MB) is sent in parts, with or
+                                without --replace, each made of whole groups: an entry with all its items and its
+                                photo, and each sheet with every entry that names it, so a part reconciles and
+                                records only its own sheets and no entry is in two parts (--replace on one entry
+                                split in two would take the first part's sheets off it). Each part is one
+                                transaction: if one fails, the parts before it stay written (said), none after.
+                                One group larger than a call: nothing written, exit 1. To split by hand: the same
+                                way, never one entry in two files.
 
 Session file: ~/.config/reelbook/config.json (chmod 600). Override with REELBOOK_CONFIG.
 
@@ -168,9 +184,10 @@ def save_cfg(cfg):
     os.chmod(CFG_PATH, 0o600)
 
 class RbHTTPError(Exception):
-    """Raised instead of exiting when the status code is in `tolerate`."""
+    """Raised instead of exiting when the status code is in `tolerate`. body: the whole answer, to read (Codex 1648 on
+    #161: a long PostgREST error cut at 400 characters was no longer JSON); the message shows its first 400 characters."""
     def __init__(self, code, body):
-        super().__init__(f"{code}: {body}"); self.code = code; self.body = body
+        super().__init__(f"{code}: {body[:400]}"); self.code = code; self.body = body
 
 def http(method, url, headers=None, data=None, raw=False, tolerate=()):
     body = data if raw or data is None else json.dumps(data).encode()
@@ -183,7 +200,7 @@ def http(method, url, headers=None, data=None, raw=False, tolerate=()):
             return json.loads(txt) if txt else None
     except urllib.error.HTTPError as e:
         if e.code in tolerate:
-            raise RbHTTPError(e.code, e.read().decode()[:400])
+            raise RbHTTPError(e.code, e.read().decode())
         die(f"{method} {url.split('?')[0]} → {e.code}: {e.read().decode()[:400]}")
 
 # ---------------------------------------------------------------------------
@@ -226,7 +243,7 @@ def password_grant(url, key, email, pwd):
         return http("POST", f"{url}/auth/v1/token?grant_type=password", {"apikey": key}, creds, tolerate=(400,))
     except RbHTTPError as e:
         if "captcha_failed" not in e.body:
-            die(f"POST {url}/auth/v1/token → {e.code}: {e.body}")
+            die(f"POST {url}/auth/v1/token → {e.code}: {e.body[:400]}")
     try:
         return http("POST", f"{url}/functions/v1/cli-login", {"apikey": key}, creds, tolerate=(400, 401, 403, 404, 413, 415, 429, 500, 502, 503))
     except RbHTTPError as e:
@@ -237,7 +254,7 @@ def password_grant(url, key, email, pwd):
             msg = json.loads(e.body).get("message")
         except (ValueError, AttributeError):
             msg = None
-        die(msg or f"POST {url}/functions/v1/cli-login → {e.code}: {e.body}")
+        die(msg or f"POST {url}/functions/v1/cli-login → {e.code}: {e.body[:400]}")
 
 def mark_cli_login(url, key, token):
     """L43: tells the app a computer is linked (reelbook_cli_at in user_metadata, read by #welcome). Best effort, in
@@ -270,7 +287,7 @@ def session():
         except RbHTTPError as e:
             if any(w in e.body.lower() for w in REVOKED):
                 die(f"Your computer was signed out of Reelbook (session revoked). Run: python3 {self_path()} login", SIGNED_OUT)
-            die(f"POST {cfg['url']}/auth/v1/token → {e.code}: {e.body}")
+            die(f"POST {cfg['url']}/auth/v1/token → {e.code}: {e.body[:400]}")
         cfg.update(access_token=tok["access_token"], refresh_token=tok["refresh_token"], expires_at=int(time.time()) + tok.get("expires_in", 3600))
         save_cfg(cfg)
     return cfg
@@ -723,7 +740,7 @@ def _remove_files(cfg, paths):
         http("DELETE", f"{cfg['url']}/storage/v1/object/sheets", hdr(cfg), {"prefixes": paths}, tolerate=range(300, 600))
         print(f"rb: removed the {len(paths)} photo(s) this publish had added", file=sys.stderr)
     except (Exception, SystemExit) as e:
-        why = f"{e.code}: {e.body}" if isinstance(e, RbHTTPError) else type(e).__name__ + (f": {e}" if str(e) else "")
+        why = f"{e.code}: {e.body[:400]}" if isinstance(e, RbHTTPError) else type(e).__name__ + (f": {e}" if str(e) else "")
         print(f"rb: could not remove the photo(s) this publish had added ({why}): {', '.join(paths)}", file=sys.stderr)
 
 def quota_message(limit):
@@ -777,7 +794,7 @@ def _publish_sheet(cfg, d, meta, q=None):
         except RbHTTPError as e:
             limit = _quota_in(e.body) or (_photos_full(_my_quota(cfg)) if e.code in (400, 403) else None)
             if limit: _quota_stop(cfg, limit, added)
-            die(f"POST {url} → {e.code}: {e.body}")
+            die(f"POST {url} → {e.code}: {e.body[:400]}")
         if remote is not None and f.name not in remote: added.append(path)
     row = {"slug": slug, "kind": "sheet", "theme": meta["theme"], "group": meta["group"], "title": meta["title"],
            "summary": meta.get("summary", ""), "duration": meta.get("duration", ""), "thumbnail": meta.get("thumbnail", "img/thumb.jpg"),
@@ -1478,9 +1495,11 @@ def _earlier(a, b):
     a, b = _instant(a), _instant(b)
     return b is not None and (a is None or a < b)
 
-def _glossary_problems(terms, texts):
+def _glossary_problems(terms, texts, stale=(), later=None):
     """Every reason not to write `terms`, in plain words. texts: {sheet slug: its text} of the notebook, None when the
-    notebook itself is missing (then what names a sheet is not checked)."""
+    notebook itself is missing (then what names a sheet is not checked). stale: the sheets published again since the
+    pass read them; a quote not found in such a sheet's new text goes to `later` instead (the caller decides: the
+    backend's glossary_put skips those sheets, the old requests would write them)."""
     out, seen = [], {}
     text_or_null = lambda v: v is None or isinstance(v, str)
     for i, e in enumerate(terms):
@@ -1521,7 +1540,10 @@ def _glossary_problems(terms, texts):
                 bad(f"{at}: the quote holds none of the entry's forms")
             if texts is None: continue
             if not isinstance(slug, str) or slug not in texts: bad(f"{at}: '{slug}' is not a sheet of this notebook")
-            elif quote and _squash(quote) not in texts[slug]: bad(f"{at}: the quote is not found in the text of sheet '{slug}'")
+            elif quote and _squash(quote) not in texts[slug]:
+                msg = f"{at}: the quote is not found in the text of sheet '{slug}'"
+                if slug in stale and later is not None: later.append(f"terms[{i}]" + (f" « {term.strip()} »" if named else "") + f": {msg}")
+                else: bad(msg)
         photo = e.get("photo")
         if photo is None: continue
         if not (isinstance(photo, dict) and isinstance(photo.get("file"), str) and photo["file"].strip()):
@@ -1628,6 +1650,115 @@ def _glossary_reconcile(cfg, theme, given, passed, slugs):
         if not left: break
     return removed, left
 
+GLOSSARY_RPC = "rpc/glossary_put"   # P10 S1b, supabase/schema.sql › the glossary write in one piece
+# what one glossary_put takes: entries, and bytes of the doc as PostgreSQL prints it (json.dumps' separators, its
+# 16 MB less a margin)
+GLOSSARY_PUT_MAX = (10000, 15_000_000)
+
+_GLOSSARY_PUT_NAMED = re.compile(r"(?<![\w.])(?:public\.)?glossary_put\b")   # not worker_glossary_put (Codex 1648 on #161)
+
+def _no_glossary_put(body):
+    """Is this 404 PostgREST saying that glossary_put itself does not exist (PGRST202 naming it)? body: the whole answer."""
+    try: err = json.loads(body)
+    except ValueError: return False
+    return (isinstance(err, dict) and err.get("code") == "PGRST202"
+            and bool(_GLOSSARY_PUT_NAMED.search(str(err.get("message", "")))))
+
+def _glossary_doc(theme, terms, given, passed, replace, checked):
+    doc = {"notebook": theme, "terms": terms}
+    if replace: doc["replace"] = True
+    if given is not None: doc["passed"] = [{"slug": s, "updated_at": at} for s, at in passed.items()]
+    if checked: doc["checked"] = [{"slug": s, "updated_at": checked[s]} for s in sorted(checked)]
+    return doc
+
+def _glossary_fits(doc, limit=None):
+    limit = limit or GLOSSARY_PUT_MAX
+    return len(doc["terms"]) <= limit[0] and len(json.dumps(doc, ensure_ascii=False).encode("utf-8")) <= limit[1]
+
+def _glossary_lots(theme, terms, given, passed, replace, checked, limit=None):
+    """The docs of glossary_put for a file too large for one call (Codex 3001 on #161), in parts of whole groups: an
+    entry with all its items and its photo, a sheet with every entry that names it, two entries with the same term
+    and sense together. So each part reconciles and records only its own sheets, and no entry is in two parts (with
+    --replace, the second part would take the first part's sheets off that entry). The groups in the file's order,
+    packed in as few parts as fit; None when one group alone does not fit."""
+    limit, up = limit or GLOSSARY_PUT_MAX, {}
+    def find(x):
+        while up.setdefault(x, x) != x:
+            up[x] = up[up[x]]; x = up[x]
+        return x
+    def join(a, b): up[find(a)] = find(b)
+    for i, e in enumerate(terms):
+        find(("e", i))
+        if not isinstance(e, dict): continue
+        if isinstance(e.get("term"), str) and isinstance(e.get("sense"), (str, type(None))): join(("e", i), ("k",) + _glossary_key(e))
+        for it in e.get("sheets") or []:
+            if isinstance(it, dict) and isinstance(it.get("slug"), str): join(("e", i), ("s", it["slug"]))
+        if isinstance(e.get("photo"), dict) and isinstance(e["photo"].get("slug"), str): join(("e", i), ("s", e["photo"]["slug"]))
+    groups = {}   # root: [entries, sheets, bytes], in the order of the file
+    size = lambda x: len(json.dumps(x, ensure_ascii=False).encode("utf-8")) + 2   # in its list, with ", "
+    for i in range(len(terms)):
+        g = groups.setdefault(find(("e", i)), [[], [], 0]); g[0].append(i); g[2] += size(terms[i])
+    for s in list(passed) + [s for s in checked if s not in passed]:
+        g = groups.setdefault(find(("s", s)), [[], [], 0]); g[1].append(s)
+        g[2] += sum(size({"slug": s, "updated_at": d[s]}) for d in (passed, checked) if s in d)
+    base = len(json.dumps(_glossary_doc(theme, [], given, {}, replace, {"": ""}), ensure_ascii=False).encode("utf-8"))
+    make = lambda es, ss: _glossary_doc(theme, [terms[i] for i in es], given, {s: passed[s] for s in ss if s in passed},
+                                        replace, {s: checked[s] for s in ss if s in checked})
+    lots, es, ss, n = [], [], [], 0
+    for g_es, g_ss, g_n in groups.values():
+        if len(g_es) > limit[0] or base + g_n > limit[1]: return None
+        if (es or ss) and (len(es) + len(g_es) > limit[0] or base + n + g_n > limit[1]):
+            lots.append(make(es, ss)); es, ss, n = [], [], 0
+        es.extend(g_es); ss.extend(g_ss); n += g_n
+    if es or ss: lots.append(make(es, ss))
+    return lots
+
+def _glossary_put_rpc(cfg, theme, terms, given, passed, replace, file, checked=None):
+    """Write the file with the backend's glossary_put, in one transaction: False when the backend does not have it
+    (PostgREST 404 with PGRST202 naming glossary_put: a schema.sql older than P10 S1b), and the caller writes with its
+    own requests, as before; any other error stops here, before any write (Codex pass 1 on #161).
+    passed: {slug: the date to record} as _glossary_passed made it (a plain slug already carries the sheet's date).
+    checked: {slug: the updated_at of the text its quotes were checked on}.
+    A file larger than one call: in parts of whole groups (_glossary_lots), one transaction each, one after the other."""
+    lots = [_glossary_doc(theme, terms, given, passed, replace, checked or {})]
+    if not _glossary_fits(lots[0]):
+        lots = _glossary_lots(theme, terms, given, passed, replace, checked or {})
+        if lots is None:
+            die(f"{file}: too large for one put ({len(terms)} entries; 10 000 entries and 16 MB at most), and one group of "
+                f"entries linked by the sheets they share does not fit in one either; nothing written")
+    res = {}
+    for k, doc in enumerate(lots):
+        # what is already written when part k + 1 stops
+        part = f" by part {k + 1} of {len(lots)} (part{'s 1 to' if k > 1 else ''} {k} written)" if k else ""
+        try:
+            got = rest(cfg, "POST", GLOSSARY_RPC, {"p_theme": theme, "p_doc": doc}, tolerate=(400, 404))
+        except RbHTTPError as e:
+            if not k and e.code == 404 and _no_glossary_put(e.body): return False   # no such function here: the old way, no message
+            die(f"POST {GLOSSARY_RPC} → {e}" + (f"; nothing written{part}" if k else ""))
+        if not isinstance(got, dict) or "ok" not in got:
+            die(f"POST {GLOSSARY_RPC}: unexpected answer {json.dumps(got)[:200]}" + (f"; nothing written{part}" if k else ""))
+        if not got["ok"]:
+            problems = got.get("problems") or [got.get("error", "refused")]
+            for p in problems: print(f"rb: {p}", file=sys.stderr)
+            if got.get("error") == "busy":
+                die(f"glossary {theme}: another command wrote the same words meanwhile; nothing written{part}; run this again")
+            die(f"{file}: {len(problems)} problem(s), nothing written{part}")
+        for key, v in got.items():
+            if key == "stale": res["stale"] = res.get("stale", []) + list(v or [])
+            elif isinstance(v, int) and not isinstance(v, bool): res[key] = res.get(key, 0) + v
+    if len(lots) > 1: print(f"glossary {theme}: larger than one put takes: written in {len(lots)} parts of whole groups")
+    n = lambda k: int(res.get(k) or 0)
+    plural = lambda k, one, many: f"{n(k)} {one if n(k) == 1 else many}"
+    stale = res.get("stale") or []
+    print(f"glossary {theme}: {n('inserted')} inserted, {n('updated')} updated, {n('unchanged')} unchanged"
+          + (f", {plural('removed', 'association', 'associations')} removed (sheets read again)" if n("removed") else "")
+          + (f", {len(stale)} sheet{'' if len(stale) == 1 else 's'} published again meanwhile (not reconciled, not recorded as read)" if stale else "")
+          + (f", {plural('skipped', 'entry', 'entries')} skipped (only for sheets published again)" if n("skipped") else ""))
+    if n("recorded") or n("kept"):
+        print(f"glossary {theme}: {plural('recorded', 'sheet', 'sheets')} recorded as read"
+              + (f", {n('kept')} left as recorded (a later version was read meanwhile)" if n("kept") else ""))
+    return True
+
 def _glossary_put(theme, file, replace):
     try:
         doc = json.loads(pathlib.Path(file).read_text(encoding="utf-8"))
@@ -1648,13 +1779,29 @@ def _glossary_put(theme, file, replace):
         dates = {r["slug"]: r.get("updated_at") for r in sheets}   # of the text the quotes are checked against
     if doc.get("notebook") not in (None, theme):
         problems.append(f"the file is the glossary of notebook '{doc.get('notebook')}', not of '{theme}'")
-    problems += _glossary_problems(terms, texts)
     # "passed": the sheets the pass read (P11 G2a), those where it found no word included
     passed, bad = _glossary_passed(doc.get("passed"), None if texts is None else dates)
+    # a sheet published again since the pass read it (Codex 1699 on #161): its quotes are not checked against its new
+    # text, since glossary_put writes none of the file's items for it; every other sheet is checked as before
+    stale = {s for s, at in passed.items() if _earlier(at, dates.get(s))}
+    stale_quotes = []
+    problems += _glossary_problems(terms, texts, stale, stale_quotes)
     problems += bad
     if problems:
         for p in problems: print(f"rb: {p}", file=sys.stderr)
         die(f"{file}: {len(problems)} problem(s), nothing written")
+    # the version of each sheet whose text the quotes were checked on (Codex 1644 on #161), with or without "passed":
+    # glossary_put drops the items of a sheet published again since
+    named = {it.get("slug") for e in terms for it in (e.get("sheets") or []) if isinstance(it, dict)}
+    named |= {e["photo"].get("slug") for e in terms if isinstance(e.get("photo"), dict)}
+    checked = {s: dates[s] for s in named if isinstance(s, str) and s in dates and s not in stale}
+    # P10 S1b: a backend with glossary_put writes the whole file in one transaction (the sheets' versions checked under
+    # their locks, the merge, the reconciliation and the record together), so a sheet published again between two
+    # passes never keeps a wrong association. A backend without it (before schema.sql is run again): the requests below.
+    if _glossary_put_rpc(cfg, theme, terms, doc.get("passed"), passed, replace, file, checked): return
+    if stale_quotes:   # the requests below would write the items of a stale sheet: its quotes are checked, as before
+        for p in stale_quotes: print(f"rb: {p}", file=sys.stderr)
+        die(f"{file}: {len(stale_quotes)} problem(s), nothing written")
     # A new entry is inserted; one that exists is merged (or, with --replace, overwritten). No entry is ever deleted.
     # Two commands at once: an update names the updated_at it read (the table's trigger changes it at each write), so
     # one that matches no row was overtaken; an insert the unique index refuses (409, 23505) met an entry inserted

@@ -38,13 +38,31 @@ test('the table: one row per entry, the columns of the data contract and no othe
 });
 
 test('one entry per word and sense in a notebook of an account, the term and the sense whatever their case, as rb.py', () => {
-  // Codex pass 2 on #138: the index compared the sense as written, rb.py's _glossary_key ignores its case
-  const NEW = "create unique index if not exists glossary_words_one_entry_ci on public.glossary_words (user_id, theme, lower(term), lower(coalesce(sense, '')));";
+  // Codex pass 2 on #138: the index compared the sense as written, rb.py's _glossary_key ignores its case; Codex 3228
+  // on #161: lower() depended on the database's collation, the key is now Python's (trimmed, ICU's lower case)
+  const NEW = 'create unique index glossary_words_one_entry_key on public.glossary_words (user_id, theme, public.p10_gl_key(term), public.p10_gl_key(sense));';
+  const CI = "create unique index if not exists glossary_words_one_entry_ci on public.glossary_words (user_id, theme, lower(term), lower(coalesce(sense, '')));";
   const DROP = 'drop index if exists public.glossary_words_one_entry;';
-  // a backend that has the first index gets the new one, then loses the old: never a moment without the rule
-  assert.ok(at(NEW) < at(DROP));
-  assert.equal([...section.matchAll(/create unique index/g)].length, 1);
+  // a backend that has an earlier index gets the new one, then loses the old: never a moment without the rule; two
+  // rows the new key finds equal: the new one is not made, the previous one stays (or is made), with a warning
+  assert.ok(at(NEW) < at('drop index if exists public.glossary_words_one_entry_ci;') && at(NEW) < at(DROP));
+  assert.match(section, /if to_regclass\('public\.glossary_words_one_entry_key'\) is null then begin create unique index glossary_words_one_entry_key [^;]*; exception when unique_violation then raise warning 'reelbook: /);
+  assert.match(section, /if to_regclass\('public\.glossary_words_one_entry_key'\) is not null then drop index if exists public\.glossary_words_one_entry_ci; else create unique index if not exists glossary_words_one_entry_ci /);
+  assert.ok(section.includes(CI));
+  assert.equal([...section.matchAll(/create unique index/g)].length, 2);
   assert.doesNotMatch(section, /create unique index if not exists glossary_words_one_entry /);
+  // the key, made before the table: Python's strip(), then ICU's lower case whatever the database's collation
+  const key = flat.slice(at('create or replace function public.p10_gl_key('), start);
+  assert.match(key, /select public\.p10_gl_lower\(coalesce\(public\.p10_gl_clean\(x\), ''\)\)/);
+  const lower = flat.slice(at("if exists (select 1 from pg_catalog.pg_collation where collname = 'und-x-icu' and collprovider = 'i') then"), start);
+  assert.match(lower, /^[^;]* then execute \$f\$create or replace function public\.p10_gl_lower\(x text\) returns text language sql immutable security definer set search_path = '' as \$b\$ select lower\(x collate pg_catalog\."und-x-icu"\) \$b\$ \$f\$;/);
+  assert.match(lower, /else execute [^;]*translate\(x, 'ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÑÒÓÔÕÖØŒÙÚÛÜÝŸ', 'àáâãäåæçèéêëìíîïñòóôõöøœùúûüýÿ'\)[^;]*; raise warning 'reelbook: this PostgreSQL has no ICU collation/, 'the fallback says so');
+  for (const f of ['p10_gl_clean', 'p10_gl_lower', 'p10_gl_key']) {
+    // run by the index on every write: the roles that write the table run them, not anon
+    assert.ok(flat.includes(`revoke execute on function public.${f}(text) from public, anon;`), f);
+    assert.ok(flat.includes(`grant execute on function public.${f}(text) to authenticated, service_role;`), f);
+    assert.ok(at(`grant execute on function public.${f}(text)`) < start, f);
+  }
   // the same identity as the command's
   const rb = fs.readFileSync(path.join(__dirname, '../tools/rb.py'), 'utf8');
   assert.ok(rb.includes('return (e["term"].strip().lower(), (e.get("sense") or "").strip().lower())'), '_glossary_key');
@@ -70,8 +88,11 @@ test('updated_at follows a change, with the trigger function of the other tables
 });
 
 test('idempotent and additive: every statement of the section can run again, and none touches another table', () => {
-  const statements = section.split(';').map(s => s.trim()).filter(Boolean);
-  assert.equal(statements.length, 9);
+  // the index's do block (Codex 3228 on #161), checked by the test above, counts as one statement here
+  const DO = section.match(/ do \$\$ begin if to_regclass\('public\.glossary_words_one_entry_key'\).*? end \$\$;/)[0];
+  const statements = section.replace(DO, ' ').split(';').map(s => s.trim()).filter(Boolean);
+  assert.equal(statements.length, 8);
+  assert.doesNotMatch(DO, /\b(drop table|drop column|truncate|delete from|update public|insert into)\b/);
   const OLD_INDEX = 'drop index if exists public.glossary_words_one_entry';   // the first version of this table's unique index
   assert.equal(statements.filter(s => s === OLD_INDEX).length, 1);
   for (const s of statements.filter(s => s !== OLD_INDEX)) {
@@ -159,4 +180,134 @@ test('glossary_passes: in the block of the glossary, after the words; no foreign
   for (const s of ['Written by tools/rb.py signed in as the account', 'the app does not use this table', 'Re-run this whole file to create it (idempotent, additive: nothing else changes)',
     'Current accounts: nothing changes', 'A backend without it keeps working', 'nothing in sheets or in `rb.py publish` changes'])
     assert.ok(head.includes(s), s);
+});
+
+// ---- P10 S1b: the glossary write in one piece (glossary_put, worker_glossary_put). The SQL itself runs in the bench
+// tests/sql/p10-worker/run.mjs (section 19); here, what must stay true of the text.
+const S1B_HEAD = '-- P10 slice 2 — the glossary write in one piece';
+const s1bRaw = sql.slice(sql.indexOf(S1B_HEAD));
+const s1b = s1bRaw.split('\n').map(l => l.replace(/--.*$/, '')).join('\n').replace(/\s+/g, ' ');
+const s1bFn = name => {
+  const i = s1b.indexOf(`create or replace function public.${name}(`);
+  assert.ok(i > -1, name);
+  return s1b.slice(i, s1b.indexOf('$$;', s1b.indexOf('$$', i) + 2) + 3);
+};
+const S1B_INTERNAL = {p10_gl_squash: 'text', p10_gl_items: 'jsonb, jsonb', p10_gl_write: 'uuid, text, jsonb, jsonb'};   // p10_gl_clean: with the key, before the table
+
+test('S1b: the last section of the file, after P10 slice 2, says what happens to current accounts and to rb.py', () => {
+  assert.ok(sql.indexOf(S1B_HEAD) > sql.indexOf('-- P10 slice 2 — the server\'s access'));
+  assert.equal(sql.split(S1B_HEAD).length, 2);
+  const head = s1bRaw.slice(0, s1bRaw.indexOf('create or replace'));
+  assert.match(head, /re-run this whole file/);
+  assert.match(head, /Current accounts: nothing changes/);
+  assert.match(head, /rb\.py glossary put` uses glossary_put once it exists/);
+});
+
+test('S1b: additive and idempotent: functions made or replaced, no table, no drop, no delete', () => {
+  assert.doesNotMatch(s1b, /\b(create|alter|drop) table\b/i);
+  assert.doesNotMatch(s1b, /\bdrop\s+(function|index|policy|trigger|role|schema)\b/i);
+  assert.doesNotMatch(s1b, /\b(delete from|truncate)\b/i);
+  const made = [...s1b.matchAll(/create (or replace )?function public\.(\w+)\(/g)];
+  assert.ok(made.every(m => m[1]), 'create or replace');
+  assert.deepEqual(made.map(m => m[2]).sort(), ['glossary_put', 'p10_gl_items', 'p10_gl_squash', 'p10_gl_write', 'worker_glossary_put']);
+  assert.deepEqual([...s1b.matchAll(/insert into (public\.\w+)/g)].map(m => m[1]).sort(), ['public.glossary_passes', 'public.glossary_words']);
+});
+
+test('S1b: every function security definer with an empty search_path', () => {
+  for (const name of ['glossary_put', 'worker_glossary_put', ...Object.keys(S1B_INTERNAL)])
+    assert.match(s1bFn(name), /security definer set search_path = ''/, name);
+});
+
+test('S1b: grants: glossary_put to authenticated only, worker_glossary_put to reelbook_worker only, the rest to nobody; nothing to anon or service_role', () => {
+  for (const [name, args] of Object.entries(S1B_INTERNAL))
+    assert.ok(s1b.includes(`revoke execute on function public.${name}(${args}) from public, anon, authenticated, service_role;`), name);
+  assert.ok(s1b.includes('revoke execute on function public.glossary_put(text, jsonb) from public, anon, service_role;'));
+  assert.ok(s1b.includes('revoke execute on function public.worker_glossary_put(uuid, uuid, text, jsonb, jsonb) from public, anon, authenticated, service_role;'));
+  const grants = [...s1b.matchAll(/grant execute on function public\.(\w+)\(([^)]*)\) to ([\w, ]+?)['; ]/g)].map(m => `${m[1]}(${m[2]}) ${m[3]}`);
+  assert.deepEqual(grants.sort(), ['glossary_put(text, jsonb) authenticated', 'worker_glossary_put(uuid, uuid, text, jsonb, jsonb) reelbook_worker']);
+  assert.doesNotMatch(s1b, /grant [^;]* to [^;]*\b(anon|service_role|public)\b/);
+  // the worker's grant only where the role exists (an own backend may not have it)
+  assert.match(s1b, /if exists \(select 1 from pg_roles where rolname = 'reelbook_worker'\) then execute 'grant execute on function public\.worker_glossary_put/);
+});
+
+test('S1b glossary_put: the caller\'s account, never another', () => {
+  const f = s1bFn('glossary_put');
+  assert.match(f, /if auth\.uid\(\) is null then raise exception using errcode = '42501'/);
+  assert.match(f, /return public\.p10_gl_write\(auth\.uid\(\), p_theme, p_doc, null\);/);
+});
+
+test('S1b p10_gl_write: one lock per notebook, the named sheets for share, stale sheets left alone, a record never moves back', () => {
+  const f = s1bFn('p10_gl_write');
+  assert.match(f, /pg_advisory_xact_lock\(hashtext\('reelbook glossary'\), hashtext\(uid::text \|\| '\/' \|\| p_theme\)\)/);
+  assert.ok(f.indexOf('pg_advisory_xact_lock') < f.indexOf('for share'), 'the notebook first, then the sheets');
+  assert.match(f, /from public\.sheets h where h\.user_id = uid and h\.theme = p_theme and h\.kind = 'sheet' and h\.slug = any \(v_named\) and \(p_allowed is null or \(p_allowed \? h\.slug and h\.id::text = p_allowed->h\.slug->>'id'\)\) order by h\.slug for share/, 'Codex 3002 (#161): the sheet by its identity');
+  assert.match(f, /from public\.user_themes t where t\.user_id = uid and t\.id = p_theme/);
+  assert.match(f, /where not \(x->>'slug' = any \(v_drop\)\)/, 'no item for a stale sheet (of passed or of checked)');
+  assert.match(f, /v_drop := v_stale;/, 'Codex 1644 (#161): checked adds to the stale sheets');
+  assert.match(f, /v_fresh := array\(select x from unnest\(v_fresh\) x where not x = any \(v_drop\)\);/);
+  assert.match(f, /'photo_stale', coalesce\(v_photo->>'slug' = any \(v_drop\), false\)/, 'Codex 3120 (#161): the photo too');
+  assert.match(f, /v_sheets := \(e->'sheets'\) \|\| v_kept;/, 'Codex 3149 (#161): replace keeps the stored items of stale sheets');
+  assert.match(f, /v_ph := case when coalesce\(w\.photo->>'slug' = any \(v_drop\), false\) or \(e->>'photo_stale'\)::boolean then w\.photo else/, 'Codex 3201 (#161): the stored photo of a stale sheet first');
+  assert.match(f, /if p_allowed is not null then for v_slug in select x from unnest\(v_named\) x where v_dates \? x and not x = any \(v_seen\) order by 1 loop probs := probs \|\| format\('checked: ''%s'' is missing/, 'Codex 3023 (#161): the worker gives checked for every sheet it names');
+  assert.match(f, /if jsonb_array_length\(v_terms\) > 10000 or octet_length\(p_doc::text\) > 16000000 then/, 'Codex 2979 (#161)');
+  assert.match(f, /splits it itself, with or without/, 'Codex 2979, 3001 (#161): the refusal says what to do, safe with --replace');
+  assert.match(f, /never one entry in two parts/, 'Codex 3001 (#161)');
+  assert.doesNotMatch(f, /v_rows := v_rows \|\||v_rows := array_append|v_keys/, 'a file of 10 000 entries stays linear (attention on run.mjs:1386)');
+  assert.match(f, /v_rows\[cardinality\(v_rows\) \+ 1\] := v_row;/);
+  assert.match(f, /public\.p10_gl_key\(g\.term\) = public\.p10_gl_key\(e->>'term'\) and public\.p10_gl_key\(g\.sense\) = public\.p10_gl_key\(e->>'sense'\)/, 'Codex 3228 (#161): the index\'s key');
+  assert.doesNotMatch(f, /\blower\(/, 'Codex 3228 (#161): no lower() under the database\'s collation');
+  assert.match(f, /v_pics := v_pics \|\| jsonb_build_object\(s\.slug, to_jsonb\(public\.p10_imgs\(s\.html\) \|\| case when s\.thumbnail like 'img\/%' then array\[substr\(s\.thumbnail, 5\)\]/, 'Codex 3197 (#161): the photos of the published version');
+  assert.match(f, /if not \(v_photo->>'slug' = any \(v_drop\)\) and not coalesce\(v_pics->\(v_photo->>'slug'\) \? \(v_photo->>'file'\), false\) then/, 'Codex 3197 (#161)');
+  assert.match(f, /where p\.sheet_updated_at <= excluded\.sheet_updated_at/);
+  for (const m of f.matchAll(/(update|from) public\.glossary_words g (set|where)[^;]*/g))
+    assert.match(m[0], /g\.user_id = uid|g\.id = w\.id/, m[0]);
+  assert.match(f, /when sqlstate 'RBGL1' then return jsonb_build_object\('ok', false, 'error', 'bad_merge'/);
+});
+
+test('S1b worker_glossary_put: the key first, the pair, its attempt\'s publish within 30 minutes, the sheets of that publish, the ledger kind glossary never counted', () => {
+  const f = s1bFn('worker_glossary_put');
+  const body = f.slice(f.indexOf(' begin ') + 7);
+  assert.match(body, /^perform public\.p10_worker_kid\(\);/);
+  assert.match(f, /if not public\.p10_pair\(p_request, p_attempt\) then return jsonb_build_object\('ok', false, 'error', 'bad_attempt'\)/);
+  assert.match(f, /'\{"kind": "glossary"\}'::jsonb/);
+  assert.match(f, /l\.outcome is distinct from 'published' or l\.wrote_sheets is null or c\.attempt is distinct from p_attempt/);
+  assert.match(f, /g := md5\('reelbook glossary ' \|\| p_attempt::text \|\| '\/' \|\| case when l\.wrote_themes is not null then p_theme else '' end\)::uuid;/, 'Codex 3236, 3338 (#161): one row per attempt and accepted notebook');
+  assert.ok(f.indexOf("pg_advisory_xact_lock(hashtext('reelbook glossary attempt'), hashtext(g::text))") > -1
+    && f.indexOf('pg_advisory_xact_lock') < f.indexOf('from public.processing_ledger y where y.attempt = g'), 'Codex 3242 (#161): the attempt locked, then the ledger read');
+  assert.match(f, /if x\.kind is distinct from 'glossary' or x\.glossary_of is distinct from p_attempt or x\.request_id is distinct from p_request then return jsonb_build_object\('ok', false, 'error', 'bad_attempt'\); end if; perform public\.p10_ledger\(g, null/, 'Codex 3310 (#161): only this pass\'s own row is replayed or charged');
+  assert.ok(f.indexOf('not (p_theme = any (l.wrote_themes))') < f.indexOf('g := md5('), 'Codex 3338 (#161): a refused notebook keeps no cost');
+  assert.match(f, /r\.status = 'processing' and r\.processed_at is not distinct from c\.claimed_at then return jsonb_build_object\('ok', false, 'error', 'not_published'\)/, 'Codex 3248 (#161)');
+  assert.match(f, /if l\.wrote_themes is not null and \(p_theme is null or not \(p_theme = any \(l\.wrote_themes\)\)\) then return jsonb_build_object\('ok', false, 'error', 'bad_doc'/, 'Codex 3264 (#161)');
+  assert.match(f, /set answer = v, glossary_of = p_attempt where y\.attempt = g;/);
+  assert.match(f, /r\.status is distinct from 'done'/);
+  assert.match(f, /l\.at < clock_timestamp\(\) - interval '30 minutes'/);
+  assert.match(f, /from public\.requests q where q\.id = p_request for share; select \* into c from public\.request_claims k where k\.request_id = p_request for share;/,
+    'lock order of the other worker_* functions: the request, then its claim');
+  assert.match(f, /perform public\.p10_ledger\(g, c\.user_id, p_request, case [^;]*, v->>'error', false, v_cost, null\);/, 'never counted');
+  assert.match(f, /return public\.p10_answer\(g\);/, 'a replay answers what the first call got');
+  assert.match(f, /public\.p10_gl_write\(c\.user_id, p_theme, case when jsonb_typeof\(p_doc\) = 'object' then p_doc - 'replace' else p_doc end, l\.wrote_sheets\)/, 'Codex 3259, 3002 (#161): the sheets the publish wrote');
+  // Codex 3373 (#161): a file refused keeps nothing, so the corrected pass of the same attempt is read
+  assert.match(f, /if v->>'error' in \('busy', 'bad_doc', 'bad_merge'\) then return v; end if;/);
+  assert.ok(f.indexOf("if v->>'error' in ('busy', 'bad_doc', 'bad_merge')") < f.indexOf('perform public.p10_ledger(g, c.user_id'), 'before the ledger row');
+});
+
+test('S1b (Codex pass 1 on #161): a glossary row is never an attempt, the routing reads the video, a publish keeps what it wrote', () => {
+  const flat = sql.split('\n').map(l => l.replace(/--.*$/, '')).join('\n').replace(/\s+/g, ' ');
+  const fn = name => { const i = flat.indexOf(`create or replace function public.${name}(`); assert.ok(i > -1, name); return flat.slice(i, flat.indexOf('$$;', flat.indexOf('$$', i) + 2)); };
+  for (const c of ['wrote_sheets jsonb', 'wrote_themes text[]', 'glossary_of uuid'])
+    assert.ok(flat.includes(`alter table public.processing_ledger add column if not exists ${c};`), c);
+  assert.ok(flat.indexOf('add column if not exists glossary_of uuid') < flat.indexOf('create or replace function public.p10_pair('), 'the column before the functions that read it');
+  assert.match(fn('p10_pair'), /l\.request_id = p_request and l\.glossary_of is null\)/, '3235');
+  assert.match(fn('p10_to_computer'), /where l\.request_id = rid and l\.glossary_of is null order by/, '3267');
+  assert.match(fn('worker_publish'), /set answer = v_ans, wrote_sheets = v_wrote, wrote_themes = array\(select distinct e->>'theme' from jsonb_array_elements\(sh\) e order by 1\) where l\.attempt = p_attempt;/, '3259, 3264');
+  assert.match(fn('worker_publish'), /v_wrote := \(select coalesce\(jsonb_object_agg\(s\.slug, jsonb_build_object\('id', s\.id, 'updated_at', s\.updated_at\)\), '\{\}'\) from public\.sheets s where s\.user_id = c\.user_id and s\.slug = any \(slugs\)\);/, 'Codex 3002, 3023 (#161)');
+  assert.match(fn('worker_publish'), /'sheets', \(select coalesce\(jsonb_agg\(jsonb_build_object\('slug', x\.key, 'updated_at', x\.value->'updated_at'\)/, 'Codex 3023 (#161): the versions go back to the worker');
+});
+
+test('S1b (Codex pass 2 on #161, attention 2926; pass 3, 2938): the normalization does not depend on the database\'s locale', () => {
+  const W = String.raw`[\s\u001c-\u001f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`;
+  assert.ok(s1bFn('p10_gl_squash').includes(`select public.p10_gl_lower(btrim(regexp_replace(coalesce(x, ''), '${W}+', ' ', 'g')))`), 'ICU\'s lower case, no table of capitals');
+  const clean = flat.slice(at('create or replace function public.p10_gl_clean('), start);
+  assert.ok(clean.includes(`'^${W}+|${W}+$'`));
+  assert.equal([...flat.matchAll(/create or replace function public\.p10_gl_clean\(/g)].length, 1);
 });
