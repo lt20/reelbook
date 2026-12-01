@@ -24,6 +24,10 @@
 //   &limit=<n>                      its monthly limit (10 by default; 0: the server makes nothing for this account)
 //   &caps=too_long_handover         lot S1c's `caps`: the server leaves a too-long video handed to the computer
 //   &fb=empty|gone                  send_feedback() answers nothing (a 404 with an empty body), or is missing (PGRST202)
+//   ?owner[=paused|quiet|over]      P10 S7: owner_dashboard() answers as to the owner (a month under way; paused: the
+//                                   server stopped, near the cap; quiet: the 1st of a month, nothing yet; over: 120 %
+//                                   of a cap lowered to 600 $ after the spend); without it
+//                                   {ok: false}, as to every other account
 //   ?hosted                         P10 A: the server works for this account (user_metadata.reelbook_hosted_at): on the
 //                                   hosted backend (the preview's default) the app is in its hosted mode
 //   ?resend=soon|hour|offline       resend and resetPasswordForEmail answer that (L41); ?net=off: every auth call fails
@@ -246,6 +250,27 @@
   }
 
   let seatReads = 0;
+  // P10 S7: owner_dashboard() as the owner sees it (?owner); the times are minutes before now
+  const fakeDashboard = mode => {
+    const ago = m => new Date(Date.now() - m * 60000).toISOString();
+    if (mode === 'quiet') return {ok: true, at: ago(0), paused: false, caps: {month_usd: 780, account_day_usd: 3, video_usd: 1.5},
+      spend: {today_usd: 0, month_usd: 0}, videos: {today: {published: 0, failed: 0, in_progress: 0}, month: {published: 0, failed: 0, in_progress: 0}},
+      average: {video_usd: null, with_failures_usd: null, glossary_usd: null}, accounts: [], recent: [], leases: []};
+    const over = mode === 'over', hot = mode === 'paused' || over;
+    return {ok: true, at: ago(0), paused: hot, caps: {month_usd: over ? 600 : 780, account_day_usd: 3, video_usd: 1.5},
+      spend: {today_usd: hot ? 19.42 : 6.37, month_usd: over ? 720 : hot ? 702.15 : 214.5},
+      videos: {today: {published: hot ? 31 : 9, failed: hot ? 2 : 1, in_progress: hot ? 0 : 1}, month: {published: hot ? 1004 : 296, failed: hot ? 23 : 9, in_progress: hot ? 0 : 1}},
+      average: {video_usd: 0.5312, with_failures_usd: 0.5604, glossary_usd: 0.1843},
+      accounts: [{id: '3f2a9c1e', videos: 10, usd: 7.4, last_at: ago(4)}, {id: 'b71d04aa', videos: 8, usd: 5.92, last_at: ago(38)},
+        {id: '0c95e6d2', videos: 6, usd: 3.81, last_at: ago(190)}, {id: 'e4410f7b', videos: 2, usd: 1.33, last_at: ago(60 * 26)}],
+      recent: [{at: ago(4), account: '3f2a9c1e', outcome: 'published', reason: null, usd: 0.19, platform: 'instagram', kind: 'glossary'},
+        {at: ago(5), account: '3f2a9c1e', outcome: 'published', reason: null, usd: 0.61, platform: 'instagram', kind: 'video'},
+        {at: ago(21), account: '0c95e6d2', outcome: 'failed', reason: 'fetch_blocked', usd: 0.02, platform: 'tiktok', kind: 'video'},
+        {at: ago(38), account: 'b71d04aa', outcome: 'published', reason: null, usd: 0.48, platform: 'tiktok', kind: 'video'},
+        {at: ago(52), account: 'b71d04aa', outcome: 'too_long', reason: 'too_long', usd: 0, platform: 'youtube', kind: 'video'},
+        {at: ago(95), account: null, outcome: 'published', reason: null, usd: 0.57, platform: 'instagram', kind: 'video'}],
+      leases: hot ? [] : [{account: 'e4410f7b', since: ago(1), until: new Date(Date.now() + 9 * 60000).toISOString()}]};
+  };
   const fakeSeats = () => {
     const v = params.get('seats'); seatReads++;
     const taken = v === 'closed' ? 14 : v === 'last' ? (seatReads > 1 ? 50 : 49) : +v;
@@ -277,6 +302,8 @@
           : (name === 'share_invites' || name === 'my_invites') && params.has('invites') ? {data: {left: +params.get('invites'), total: 2}, error: null, status: 200}
           : name === 'pending_share_invite' || name === 'ack_share_invite' ? {data: null, error: null, status: 200}
           : name === 'join_waitlist' && params.has('seats') ? {data: 'ok', error: null, status: 200}
+          // P10 S7: ?owner[=paused|quiet]: the owner's dashboard; else {ok: false}, as to any other account
+          : name === 'owner_dashboard' ? {data: params.has('owner') ? fakeDashboard(params.get('owner')) : {ok: false}, error: null, status: 200}
           // P10 S4: ?served=<used> (of 10, from 1 December): my_processing() serves this account; send_feedback() keeps nothing
           : name === 'my_processing' && params.has('served') ? {data: {served: true, used: +params.get('served') || 0, limit: params.has('limit') ? +params.get('limit') : 10, resets_at: '2026-12-01T00:00:00Z', ...(params.has('waiting') ? {waiting: params.get('waiting')} : {}), ...(params.has('caps') ? {caps: params.get('caps').split(',')} : {})}, error: null, status: 200}
           // the id of the row kept (the app says « Sent » on it only); &fb=empty: a 404 with an empty body as supabase-js

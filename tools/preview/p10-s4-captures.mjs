@@ -1,11 +1,14 @@
 // P10 S4: captures of a served account (docs/audit-design/captures/p10-s2), WebKit iPhone 14, light and dark, reduced
 // motion. ?served=<used> on the fake backend: my_processing() serves the account (<used> of 10). Two links are added
 // before the fake backend reads them: req-w (an Instagram reel not started) and req-l (a video over 3 minutes).
+// P10 S7: ?owner[=paused|quiet] — owner_dashboard() answers as to the owner: « Server dashboard » in Settings › Reelbook
+// and the #settings/server page (shots 24 to 29; 29: 120 % of a lowered cap). A third argument keeps the shots whose name matches it (a regular expression);
+// report.json then keeps the other shots' lines.
 // Before: tools/preview/build.sh <out>, then tools/preview/serve.sh <out> 8824.
-// usage: node tools/preview/p10-s4-captures.mjs <shots dir> <port>
-import {createRequire} from 'node:module'; import {homedir} from 'node:os'; import {join} from 'node:path'; import {mkdirSync, writeFileSync} from 'node:fs';
+// usage: node tools/preview/p10-s4-captures.mjs <shots dir> <port> [<name filter>]
+import {createRequire} from 'node:module'; import {homedir} from 'node:os'; import {join} from 'node:path'; import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 const {webkit, devices} = createRequire(import.meta.url)(join(homedir(), '.cache/reelbook-e2e/node_modules/playwright'));
-const [,, OUT, PORT] = process.argv; mkdirSync(OUT, {recursive: true});
+const [,, OUT, PORT, ONLY] = process.argv; mkdirSync(OUT, {recursive: true});
 const BASE = `http://127.0.0.1:${PORT}/index.html`;
 const MORE = [
   {id: 'req-w', url: 'https://www.instagram.com/reel/PREVIEW0401/', status: 'queued', reason: null, theme: 'strength', slug: null, note: null, created_at: '2026-11-29T08:00:00Z', processed_at: null},
@@ -43,10 +46,18 @@ const S = {
   '21-queue-limit-zero': {q: '?served=0&limit=0', run: async p => { await queue(p); await p.evaluate(() => document.getElementById('otw-mode').scrollIntoView({block: 'end'})); await p.waitForTimeout(300); }},
   '22-feedback-not-sent': {q: '?served=7&fb=empty', h: '#settings', run: async p => { await p.waitForSelector('#s-feedback:not([hidden])'); await p.waitForTimeout(400); await p.click('#s-feedback'); await p.fill('#fb-body', 'The rest timer is hard to read in the sun.'); await p.click('#fb-send'); await p.waitForSelector('#fb-err:not([hidden])'); await p.waitForTimeout(300); }},
   '23-feedback-gone': {q: '?served=7&fb=gone', h: '#settings', run: async p => { await p.waitForSelector('#s-feedback:not([hidden])'); await p.waitForTimeout(400); await p.click('#s-feedback'); await p.fill('#fb-body', 'The rest timer is hard to read in the sun.'); await p.click('#fb-send'); await p.waitForSelector('#fb-err:not([hidden])'); await p.waitForTimeout(300); }},
+  // P10 S7: the owner's server dashboard
+  '24-settings-server-dashboard-row': {q: '?served=7&owner', h: '#settings', run: async p => { await p.waitForSelector('#s-admin:not([hidden])'); await p.waitForTimeout(500); await p.evaluate(() => document.getElementById('s-admin').scrollIntoView({block: 'center'})); await p.waitForTimeout(300); }},
+  '25-admin-dashboard': {q: '?served=7&owner', h: '#settings/server', run: settings('#adm-body .adm-top')},
+  '26-admin-dashboard-paused': {q: '?served=7&owner=paused', h: '#settings/server', run: settings('#adm-body .adm-badge')},
+  '27-admin-dashboard-latest': {q: '?served=7&owner', h: '#settings/server', run: async p => { await p.waitForSelector('#adm-body .adm-top'); await p.waitForTimeout(500); await p.evaluate(() => document.getElementById('adm-foot').scrollIntoView({block: 'end'})); await p.waitForTimeout(300); }},
+  '28-admin-dashboard-quiet': {q: '?served=7&owner=quiet', h: '#settings/server', run: settings('#adm-body .adm-top')},
+  '29-admin-dashboard-over-cap': {q: '?served=7&owner=over', h: '#settings/server', run: settings('#adm-body .adm-bar.full')},
   '10-settings-root-feedback-row': {q: '?served=7', h: '#settings', run: async p => { await p.waitForSelector('#s-feedback:not([hidden])'); await p.waitForTimeout(500); await p.evaluate(() => document.getElementById('s-reelbook').scrollIntoView()); await p.waitForTimeout(300); }}
 };
 const b = await webkit.launch(); const report = [];
 for (const [name, s] of Object.entries(S)) for (const scheme of ['light', 'dark']) {
+  if (ONLY && !new RegExp(ONLY).test(name)) continue;
   const c = await b.newContext({...devices['iPhone 14'], deviceScaleFactor: 1.5, colorScheme: scheme, reducedMotion: 'reduce'});
   await c.route(/supabase\.co/, r => r.abort());
   await c.addInitScript(init);
@@ -56,5 +67,6 @@ for (const [name, s] of Object.entries(S)) for (const scheme of ['light', 'dark'
   report.push({name, scheme, errs});
   await c.close();
 }
-await b.close(); writeFileSync(join(OUT, 'report.json'), JSON.stringify(report, null, 1)); console.log(JSON.stringify(report.filter(r => r.errs.length), null, 1));
+const kept = ONLY && existsSync(join(OUT, 'report.json')) ? JSON.parse(readFileSync(join(OUT, 'report.json'), 'utf8')).filter(r => !report.some(n => n.name === r.name && n.scheme === r.scheme)) : [];
+await b.close(); writeFileSync(join(OUT, 'report.json'), JSON.stringify([...kept, ...report], null, 1)); console.log(JSON.stringify(report.filter(r => r.errs.length), null, 1));
 process.exit(report.some(r => r.errs.length) ? 1 : 0);

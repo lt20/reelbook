@@ -1776,7 +1776,10 @@ alter table public.account_quotas add column if not exists served boolean;   -- 
 -- The server's settings: one row, made here once with the values of decision 25 and the coordinator's choices, then
 -- changed by the owner (update public.worker_settings set month_cap_usd = …). Without the row the server makes nothing.
 -- To stop the server: update public.worker_settings set paused = true. Never delete the row: a later replay of this
--- file makes it again, with paused false. A replay inserts the row only when there is none and never touches paused.
+-- file makes it again, paused: without the row the server was stopped, and a replay never starts it (Codex 3743 on
+-- #168). A replay inserts the row only when there is none and never touches an existing one (paused, the caps): a new
+-- base is born paused too, and the owner starts the server with « update public.worker_settings set paused = false; »
+-- once the links already queued are checked (server/deploy/RUNBOOK-fr.md, section 11, step 7; Codex pass 3 of #168).
 -- video_cap_usd (S1c): what one video may cost (decision 12, the worker's per-video cap); the server takes a link only
 -- while the month has that much left under month_cap_usd, as the worker itself checks (so the 780 $ hold).
 create table if not exists public.worker_settings (
@@ -1792,7 +1795,7 @@ alter table public.worker_settings add column if not exists paused boolean not n
 alter table public.worker_settings add column if not exists video_cap_usd numeric(10, 2) not null default 1.50 check (video_cap_usd >= 0);
 alter table public.worker_settings enable row level security;
 revoke all on public.worker_settings from anon, authenticated, service_role;
-insert into public.worker_settings (id) values (true) on conflict (id) do nothing;
+insert into public.worker_settings (id, paused) values (true, true) on conflict (id) do nothing;
 
 -- The keys the server may sign in with: the kid of each token the owner signed. Never the token nor the secret.
 create table if not exists public.worker_keys (
@@ -3714,3 +3717,127 @@ begin
     execute 'grant execute on function public.worker_glossary_cost(uuid, uuid, text, jsonb) to reelbook_worker';
   end if;
 end $$;
+
+-- ---------------------------------------------------------------------------
+-- P10 slice 2 — the owner's dashboard (lot S7; decision 21 of docs/audit-design/P10-hosted.md: « a private dashboard
+-- page »). One function for the app's #settings/server page (a sub-path of #settings, which no slug can take), read
+-- every 15 s while it is open:
+--   account_quotas.owner  true on one row at most (the index account_quotas_one_owner): the owner's account. Set by
+--     the operator only (account_quotas is written by no account), with a line that works whether the account has
+--     an account_quotas row or not (its quotas, served and note kept; Codex pass 3 of #168, 3725):
+--       insert into public.account_quotas (user_id, owner)
+--         select id, true from auth.users where email = '<you>'
+--         on conflict (user_id) do update set owner = true
+--         returning user_id, owner;
+--     One row back: that account is the owner. None: no account has that email.
+--   owner_dashboard()  {ok: false} to every account but the owner's (owner true). For the owner, from
+--     processing_ledger, request_claims and worker_settings (days and months in UTC):
+--       at, paused (true when worker_settings has no row: the server then makes nothing);
+--       caps: month_usd (month_cap_usd), account_day_usd (account_day_cap_usd), video_usd (video_cap_usd); never the
+--         server's day cap: it is the worker's REELBOOK_DAY_CAP_USD (worker.env, 20 by default), which the database
+--         cannot read;
+--       spend: today_usd, month_usd (every ledger row, glossary passes and failures included: what the 780 $ count);
+--       a published video, in every figure below: a request that is not a « Redo » (kind video, redo null) with a
+--         published row in the period, counted once (as server/report.py); a « Redo » is no video, its dollars count
+--         in the spend, in with_failures_usd and in its account's usd;
+--       videos: {today, month} × {published, failed, in_progress}: published videos; requests (not a « Redo ») with a
+--         failed row and none published in the period; the live leases (request_claims.lease_until in the future)
+--         claimed in the period;
+--       average (this month, per published video; null without one): video_usd (as `reelbook-ctl report`'s
+--         avg_usd_published, server/report.py: every attempt of a published video, its « Redo » left out),
+--         with_failures_usd (every video row's cost, failures, retries and « Redo » included),
+--         glossary_usd (the glossary passes' cost, decision 28: apart);
+--       accounts: this month's, the most spent first (200 at most): id (the first 8 characters of the account's uuid,
+--         never its email), videos (its published videos), usd (all its rows), last_at (its last ledger row);
+--       recent: the last 20 ledger rows: at, account (8 characters, null for a deleted account), outcome, usd, kind,
+--         platform (instagram, tiktok, youtube, facebook, other; null when empty) and reason (a value requests.reason
+--         or the ledger knows, else other; null when empty): codes only, whatever a row holds;
+--       leases: the live ones, the oldest first: account, since (claimed_at), until (lease_until).
+--     Reads only, no lock. Never the email, a URL, a slug, a note or free text.
+-- Added after P10 slice 2: re-run this whole file to create it (idempotent, additive: one column, false on every row,
+-- and its index). Current accounts: nothing changes; the app shows its « Server dashboard » row only when the function
+-- answers ok, that is to the account the operator marked owner.
+-- ---------------------------------------------------------------------------
+alter table public.account_quotas add column if not exists owner boolean not null default false;
+create unique index if not exists account_quotas_one_owner on public.account_quotas ((true)) where owner;
+
+create or replace function public.owner_dashboard() returns jsonb
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  v_uid uuid := auth.uid();
+  v_day timestamptz := date_trunc('day', now() at time zone 'utc') at time zone 'utc';
+  v_month timestamptz := date_trunc('month', now() at time zone 'utc') at time zone 'utc';
+  s public.worker_settings;
+  v_spend jsonb; v_videos jsonb; v_avg jsonb; v_accounts jsonb; v_recent jsonb; v_leases jsonb;
+begin
+  if v_uid is null or not exists (select 1 from public.account_quotas q where q.user_id = v_uid and q.owner is true) then
+    return jsonb_build_object('ok', false);
+  end if;
+  select * into s from public.worker_settings w where w.id;
+  -- One definition of a published video for every figure (Codex pass 3 of #168, 3777), as server/report.py's
+  -- _video_costs: a request that is not a « Redo » (kind video, redo null) with a published row in the period, counted
+  -- once whatever its rows (a retry, a give-back, a replay). A « Redo » is no video: never counted in Published, Failed
+  -- or an account's videos, never in « Video »; its dollars stay in the spend, in « With failures » (every video row's
+  -- dollars, failures, retries and Redos included, over the published videos) and in its account's usd. The bench's
+  -- case: published at 1.00 $, then a Redo at 0.20 $ → Published 1, Video 1.00, With failures 1.20, spend 1.20.
+  with m as (select * from public.processing_ledger l where l.at >= v_month),
+  v as (select coalesce(x.request_id, x.attempt) as k, x.user_id,
+               bool_or(x.outcome = 'published') as pub, bool_or(x.outcome = 'published' and x.at >= v_day) as pub_d,
+               bool_or(x.outcome = 'failed') as fail, bool_or(x.outcome = 'failed' and x.at >= v_day) as fail_d,
+               sum(x.usd) as usd
+        from m x where x.kind = 'video' and x.redo is null group by 1, 2)
+  select jsonb_build_object(
+      'today_usd', (select coalesce(sum(y.usd), 0) from m y where y.at >= v_day),
+      'month_usd', (select coalesce(sum(y.usd), 0) from m y)),
+    jsonb_build_object(
+      'today', jsonb_build_object(
+        'published', count(*) filter (where v.pub_d),
+        'failed', count(*) filter (where v.fail_d and not v.pub_d),
+        'in_progress', (select count(*) from public.request_claims c where c.lease_until > now() and c.claimed_at >= v_day)),
+      'month', jsonb_build_object(
+        'published', count(*) filter (where v.pub),
+        'failed', count(*) filter (where v.fail and not v.pub),
+        'in_progress', (select count(*) from public.request_claims c where c.lease_until > now() and c.claimed_at >= v_month))),
+    jsonb_build_object(
+      'video_usd', round(sum(v.usd) filter (where v.pub) / nullif(count(*) filter (where v.pub), 0), 4),
+      'with_failures_usd', round((select coalesce(sum(y.usd), 0) from m y where y.kind = 'video')
+                                 / nullif(count(*) filter (where v.pub), 0), 4),
+      'glossary_usd', round((select coalesce(sum(y.usd), 0) from m y where y.kind = 'glossary')
+                            / nullif(count(*) filter (where v.pub), 0), 4)),
+    (select coalesce(jsonb_agg(jsonb_build_object('id', a.id, 'videos', a.videos, 'usd', a.usd, 'last_at', a.last_at)
+                               order by a.usd desc, a.last_at desc, a.id), '[]'::jsonb)
+       from (select left(y.user_id::text, 8) as id,
+                    (select count(*) from v p where p.user_id = y.user_id and p.pub) as videos,
+                    sum(y.usd) as usd, max(y.at) as last_at
+             from m y where y.user_id is not null
+             group by y.user_id order by sum(y.usd) desc, max(y.at) desc limit 200) a)
+    into v_spend, v_videos, v_avg, v_accounts
+    from v;
+  select coalesce(jsonb_agg(jsonb_build_object('at', r.at, 'account', left(r.user_id::text, 8), 'outcome', r.outcome,
+      'reason', case when nullif(r.reason, '') is null then null
+                     when r.reason in ('signin_required', 'quota', 'needs_computer', 'private', 'removed', 'restricted',
+                                       'not_video', 'fetch_blocked', 'processing_failed', 'daily_cap', 'other', 'too_long',
+                                       'lease_lost', 'not_sent', 'signed_out', 'error', 'model_failed', 'refused_here',
+                                       'refused', 'busy', 'bad_doc', 'bad_merge', 'bad_theme', 'bad_attempt',
+                                       'not_published', 'closed', 'too_large') then r.reason
+                     else 'other' end,
+      'usd', r.usd,
+      'platform', case when nullif(r.platform, '') is null then null
+                       when r.platform in ('instagram', 'tiktok', 'youtube', 'facebook') then r.platform else 'other' end,
+      'kind', r.kind) order by r.at desc, r.attempt), '[]'::jsonb)
+    into v_recent
+    from (select * from public.processing_ledger l order by l.at desc, l.attempt limit 20) r;
+  select coalesce(jsonb_agg(jsonb_build_object('account', left(c.user_id::text, 8), 'since', c.claimed_at, 'until', c.lease_until)
+                            order by c.claimed_at, c.request_id), '[]'::jsonb)
+    into v_leases
+    from public.request_claims c where c.lease_until > now();
+  return jsonb_build_object('ok', true, 'at', now(), 'paused', coalesce(s.paused, true),
+    'caps', jsonb_build_object('month_usd', s.month_cap_usd, 'account_day_usd', s.account_day_cap_usd,
+                               'video_usd', s.video_cap_usd),
+    'spend', v_spend, 'videos', v_videos, 'average', v_avg,
+    'accounts', v_accounts, 'recent', v_recent, 'leases', v_leases);
+end $$;
+
+-- The app's: signed-in accounts only (the function itself answers the owner alone).
+revoke execute on function public.owner_dashboard() from public, anon, service_role;
+grant execute on function public.owner_dashboard() to authenticated;

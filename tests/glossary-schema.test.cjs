@@ -316,7 +316,9 @@ test('S1b (Codex pass 2 on #161, attention 2926; pass 3, 2938): the normalizatio
 
 // ---- P10 S1d: the worker reads a notebook's glossary and records a pass that wrote nothing (worker_glossary_get,
 // worker_glossary_cost). The SQL itself runs in the bench tests/sql/p10-worker/run.mjs (section 21).
-const s1dRaw = sql.slice(sql.indexOf(S1D_HEAD));
+// the section ends where the next one starts (P10 S7, the owner's dashboard: tests/p10-s7.test.cjs)
+const S7_HEAD = '-- P10 slice 2 — the owner\'s dashboard';
+const s1dRaw = sql.slice(sql.indexOf(S1D_HEAD), sql.indexOf(S7_HEAD) > sql.indexOf(S1D_HEAD) ? sql.indexOf(S7_HEAD) : undefined);
 const s1d = s1dRaw.split('\n').map(l => l.replace(/--.*$/, '')).join('\n').replace(/\s+/g, ' ');
 const s1dFn = name => {
   const i = s1d.indexOf(`create or replace function public.${name}(`);
@@ -325,7 +327,7 @@ const s1dFn = name => {
 };
 const S1D = {worker_glossary_get: 'uuid, uuid, text', worker_glossary_cost: 'uuid, uuid, text, jsonb'};
 
-test('S1d: the last section of the file, after S1b, says what happens to current accounts', () => {
+test('S1d: a section after S1b, says what happens to current accounts', () => {
   assert.ok(sql.indexOf(S1D_HEAD) > sql.indexOf(S1B_HEAD));
   assert.equal(sql.split(S1D_HEAD).length, 2);
   const head = s1dRaw.slice(0, s1dRaw.indexOf('create or replace'));

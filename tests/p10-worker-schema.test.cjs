@@ -61,7 +61,7 @@ test('additive and idempotent: no drop but the worker\'s own policies, no delete
     && t !== 'public.sheets' && t !== 'public.sessions' && t !== 'public.request_claims' && t !== 'public.feedback'
     && t !== 'public.worker_slugs' && t !== 'public.user_themes'), ['public.worker_settings']);   // user_themes: worker_add_theme, at run time
   assert.doesNotMatch(flat, /on conflict \(id\) do update/, 'a replay never touches the settings row (paused stays)');
-  assert.match(flat, /insert into public\.worker_settings \(id\) values \(true\) on conflict \(id\) do nothing;/);
+  assert.match(flat, /insert into public\.worker_settings \(id, paused\) values \(true, true\) on conflict \(id\) do nothing;/);
   for (const t of TABLES) assert.match(flat, new RegExp(`create table if not exists public\\.${t} \\(`), t);
   for (const m of code.matchAll(/create (?:unique )?index (\S+ \S+ \S+)/g)) assert.match(m[1], /^if not exists\b/, m[0]);
   for (const m of code.matchAll(/create (or replace )?function (\S+?)\(/g)) assert.ok(m[1], `${m[2]}: create or replace`);

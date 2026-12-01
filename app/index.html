@@ -137,6 +137,23 @@ pre{font:var(--fs-xs)/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;backgroun
 .s-app-b .ic-share{width:1.1em;height:1.1em;vertical-align:-.15em;margin-right:4px}
 .s-app-b .actions{margin-top:8px}
 .s-lede{margin:6px 0 18px;line-height:1.4}
+/* P10 S7: the owner's server dashboard (#settings/server), in the Settings' grouped style: three figures, the month's bar, groups */
+.adm-state{margin:10px 4px 0;display:flex;align-items:center;gap:8px;font-size:var(--fs-meta);color:var(--muted)}
+.adm-badge{flex:none;display:inline-block;font:700 var(--fs-xs)/1 var(--body);text-transform:uppercase;letter-spacing:.06em;padding:6px 10px;border-radius:var(--r-pill);background:var(--warn-bg);color:var(--warn)}
+.adm-top{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px}
+.adm-fig{background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:12px 12px 10px;min-width:0}
+.adm-fig b{display:block;font:600 var(--fs-lg)/1.15 var(--body);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.adm-fig small{display:block;margin-top:3px;font-size:var(--fs-meta);color:var(--muted)}
+.adm-bar{height:8px;margin:14px 4px 0;border-radius:var(--r-pill);background:var(--tag);overflow:hidden}
+.adm-bar>span{display:block;height:100%;min-width:2px;border-radius:inherit;background:var(--accent)}
+.adm-bar.hot>span{background:var(--warn)}
+.adm-bar.full>span{background:var(--danger)}
+#admin .rb-row{min-height:52px;cursor:default}
+#admin .rb-row b{font-weight:600}
+#admin .rb-row .s-v{color:var(--ink)}
+#admin .rb-row.adm-muted .s-v{color:var(--muted)}
+.adm-id{font:500 var(--fs-meta)/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.02em}
+.adm-none{margin:0;padding:12px 0;color:var(--muted);font-size:var(--fs-meta)}
 .s-steps{list-style:none;margin:0;padding:0;display:grid;gap:18px}
 .s-steps>li{display:grid;grid-template-columns:32px minmax(0,1fr);gap:12px}
 .s-steps .k{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:var(--tag);font:700 var(--fs-base)/1 var(--body);color:var(--ink)}
@@ -2156,6 +2173,8 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     <a class="rb-row" id="s-news" href="https://github.com/lt20/reelbook" target="_blank" rel="noopener"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M18 6l-2.5 2.5M8.5 15.5 6 18"/></svg></span><span class="rb-t">What’s new<small>Latest changes to the app</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
     <button class="rb-row" id="s-share" type="button"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3.5v11M8 7.5l4-4 4 4"/><path d="M6 11v7.5A1.5 1.5 0 0 0 7.5 20h9a1.5 1.5 0 0 0 1.5-1.5V11"/></svg></span><span class="rb-t">Share Reelbook<small>Sends a link to Reelbook, not your notebooks</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></button>
     <a class="rb-row" id="s-star" href="https://github.com/lt20/reelbook" target="_blank" rel="noopener"><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg></span><span class="rb-t">Star on GitHub<small>Reelbook is open source</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
+    <!-- P10 S7 (decision 21): the owner's server dashboard; shown only when owner_dashboard() answers ok -->
+    <a class="rb-row" id="s-admin" href="#settings/server" hidden><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></span><span class="rb-t">Server dashboard<small>Spend, videos and accounts, live</small></span><svg class="rb-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg></a>
     <!-- P8 R12: read-only; my_invites() (hidden on a backend without it, or with the beta locks off) -->
     <div class="rb-row" id="s-invites" hidden><span class="rb-ic"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M18 8v6M15 11h6"/></svg></span><span class="rb-t" id="s-invites-n"></span></div>
     </div>
@@ -2166,6 +2185,12 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
 
 <!-- P9 S: Notebook ⋯ › Delete notebook, then home with « Cooking deleted · Undo » (5 s); Undo puts the user_themes row back -->
 <div class="toast" role="status"><button type="button" id="nb-undo" hidden><span id="nb-toast"></span></button><p class="said" id="nb-said" hidden></p></div>
+<!-- ===== P10 S7 (decision 21): the owner's server dashboard (#settings/server), owner_dashboard() every 15 s while shown ===== -->
+<div id="admin" class="wrap" hidden>
+  <h1 id="adm-h">Server dashboard</h1>
+  <div id="adm-body"></div>
+  <p class="s-foot" id="adm-foot" role="status"></p>
+</div>
 <!-- ===== Sheet view ===== -->
 <div id="view" class="wide" hidden></div>
 <!-- P11 G3b: the « Glossary » page of a notebook (#<notebook>/glossary), read only: no control removes, corrects or
@@ -2337,7 +2362,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   // the day before west of Greenwich.
   const fmtDay = d => { const [y, m, dd] = String(d || '').split('-').map(Number); return y && m && dd ? fmtDate(new Date(y, m - 1, dd)) : ''; };
   const todayIso = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
-  const views = ['setup', 'auth', 'gate', 'home', 'welcome', 'settings', 'view', 'glossary', 'player', 'demo'];
+  const views = ['setup', 'auth', 'gate', 'home', 'welcome', 'settings', 'admin', 'view', 'glossary', 'player', 'demo'];
   // L30: <html lang> is the landing's language on the screens it translates (auth, setup, welcome), English elsewhere
   // #intro lives in #auth, and body:has(#intro:not([hidden])) takes the page's padding: outside #auth it must not stay on,
   // as it did after a session found on a device with no rb.backend (a confirmation link in another browser), or #setup.
@@ -7572,6 +7597,109 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       await loadShortcut();
     } catch { scErr(SC_FAIL); } finally { $('shortcut-revoke').disabled = false; }
   });
+  // ---------- P10 S7 (decision 21): the owner's server dashboard (#settings/server, in the view #admin) ----------
+  // owner_dashboard() answers {ok: false} to every account but the owner's (supabase/schema.sql, lot S7), and only the
+  // hosted backend is asked. Settings › Reelbook shows « Server dashboard » once it answered ok for this account on this
+  // backend (asked again at each visit of Settings); a backend without the function, or {ok: false}: the row stays
+  // hidden. The page reads it every 15 s while it is shown and the app visible, and stops otherwise (another page, the
+  // app in the background); back in front, it reads at once (opened in a background tab: its first read waits for the
+  // front too). An answer that withdraws the access ({ok: false}; HTTP 401 or 403, 42501: the right to run it taken
+  // back; PGRST202 or 404: the function gone) forgets the last answer, empties the page, hides the row and goes back to
+  // Settings; a passing failure (offline, a 5xx, a timeout) keeps what is shown and says « Couldn't refresh ». Opened
+  // directly on a self-hosted backend: back to Settings, nothing asked. Signed out, or another account
+  // (admDrop, from onAuthStateChange and boot): what was drawn is emptied, a read in flight is dropped, the timer stops.
+  // Its route is a sub-path of #settings: no sheet's slug can take it (an old sheet « admin » keeps its #admin).
+  const ADM_MS = 15000;
+  let adm = null, admBusy = 0, admTimer = null; // adm: {key, ok: true|false|null, data, at, failed}
+  const admKey = () => user && backend && backend.mode === 'hosted' ? backend.url + '|' + user.id : null;
+  const admOn = () => !!adm && adm.key === admKey() && adm.ok === true;
+  const paintAdminRow = () => { $('s-admin').hidden = !admOn(); };
+  const admStop = () => { if (admTimer != null && typeof clearTimeout === 'function') clearTimeout(admTimer); admTimer = null; };
+  const admClear = () => { $('adm-body').innerHTML = ''; $('adm-foot').textContent = ''; };
+  const admDrop = () => { adm = null; admBusy++; admStop(); admClear(); paintAdminRow(); };
+  // Codex pass 2 of #168 (7627): a refusal is the access withdrawn, not a passing failure
+  // Codex pass 3 of #168 (7621): an HTTP 404 with an empty body reaches the app as {status: 204, data: null, error:
+  // null}: no answer from the function is the function gone, as a refusal
+  const admDenied = r => { const e = r && r.error; if (!e) return !!r && r.data == null;
+    return r.status === 401 || r.status === 403 || r.status === 404 || e.code === '42501' || e.code === 'PGRST202' || fnMissing(r, 'owner_dashboard'); };
+  const readAdmin = async () => {
+    const c = sb, key = admKey();
+    if (!c || !key || typeof c.rpc !== 'function') return;
+    const mine = ++admBusy;
+    let r; try { r = await c.rpc('owner_dashboard'); } catch { r = null; }
+    if (mine !== admBusy || c !== sb || key !== admKey()) return; // a newer read, another account or backend
+    const q = r && !r.error && r.data && typeof r.data === 'object' ? r.data : null;
+    if (q && q.ok === true) adm = {key, ok: true, data: q, at: new Date(), failed: false};
+    else if ((q && q.ok === false) || admDenied(r)) adm = {key, ok: false}; // the last answer forgotten
+    else adm = adm && adm.key === key ? {...adm, failed: true} : {key, ok: null, failed: true}; // offline, a passing error
+    paintAdminRow();
+    if (adm.ok === false) { admStop(); admClear(); } // the access withdrawn: nothing of the last answer stays drawn
+    if (!$('admin').hidden) { if (adm.ok === false) leaveTo('settings'); else renderAdmin(); }
+  };
+  const admWanted = () => !!user && !!sb && !$('admin').hidden && document.visibilityState === 'visible';
+  const adminPoll = () => {
+    if (!admWanted()) { admStop(); return; }
+    if (admTimer != null) return;
+    admTimer = setTimeout(async () => { admTimer = null; if (!admWanted()) return; await readAdmin(); adminPoll(); }, ADM_MS);
+  };
+  document.addEventListener('visibilitychange', () => { if (admWanted() && admTimer == null) readAdmin(); adminPoll(); });
+  const admNum = v => v == null || v === '' || !isFinite(Number(v)) ? null : Number(v);
+  const admUsd = v => { const n = admNum(v); return n == null ? '—' : '$' + n.toFixed(2); };
+  const admCap = v => { const n = admNum(v); return n == null ? '—' : '$' + (Number.isInteger(n) ? String(n) : n.toFixed(2)); };
+  const admTime = iso => {
+    const d = new Date(iso); if (!iso || isNaN(d)) return '';
+    const two = n => String(n).padStart(2, '0'), hm = `${two(d.getHours())}:${two(d.getMinutes())}`;
+    return d.toDateString() === new Date().toDateString() ? hm : `${fmtDate(d)}, ${hm}`;
+  };
+  const ADM_HOST = {instagram: 'Instagram', tiktok: 'TikTok', youtube: 'YouTube', facebook: 'Facebook', other: 'Other site'};
+  const ADM_OUT = {published: 'Published', failed: 'Failed', retry: 'Retry later', too_long: 'Too long', released: 'Given back', expired: 'Lease ran out', lost: 'Lost'};
+  const admRow = (main, sub, value, muted) => `<div class="rb-row${muted ? ' adm-muted' : ''}"><span class="rb-t">${main}${sub ? `<small>${sub}</small>` : ''}</span>${value != null ? `<span class="s-v">${value}</span>` : ''}</div>`;
+  const admGroup = (label, rows, none) => `<p class="s-glab">${esc(label)}</p><div class="s-grp"><div class="rb-rows">${rows.length ? rows.join('') : `<p class="adm-none">${esc(none)}</p>`}</div></div>`;
+  const renderAdmin = () => {
+    const body = $('adm-body'), foot = $('adm-foot');
+    if (!admOn()) {
+      body.innerHTML = '';
+      foot.textContent = adm && adm.key === admKey() && adm.failed ? "Couldn't load the dashboard. It tries again in 15 s." : 'Loading…';
+      return;
+    }
+    const d = adm.data, caps = d.caps || {}, spend = d.spend || {}, v = d.videos || {}, avg = d.average || {};
+    // the text says the real share (120 % over a lowered cap), the bar and aria-valuenow stay within 0 and the cap;
+    // a cap of 0 (allowed: the server makes nothing) and an unknown one (no worker_settings row) have no bar
+    const month = Math.max(0, admNum(spend.month_usd) || 0), cap = admNum(caps.month_usd);
+    const real = cap != null && cap > 0 ? month / cap * 100 : null, fill = real == null ? 0 : Math.min(100, real);
+    const share = real == null ? '' : `${real < 10 ? real.toFixed(1) : Math.round(real)} %`;
+    const cnt = (p, k) => { const n = admNum((v[p] || {})[k]); return n == null ? 0 : n; };
+    const vids = k => `${cnt('today', k)} today · ${cnt('month', k)} this month`;
+    const accounts = (Array.isArray(d.accounts) ? d.accounts : []).map(a => admRow(`<span class="adm-id">${esc(a.id)}</span>`,
+      a.last_at ? 'Last ' + esc(admTime(a.last_at)) : '', `${esc(plural(admNum(a.videos) || 0, 'video'))} · ${admUsd(a.usd)}`));
+    const leases = (Array.isArray(d.leases) ? d.leases : []).map(l => admRow(`<span class="adm-id">${esc(l.account)}</span>`,
+      `Since ${esc(admTime(l.since))} · lease until ${esc(admTime(l.until))}`, null));
+    const recent = (Array.isArray(d.recent) ? d.recent : []).map(x => {
+      // codes only (the SQL projects platform and reason on closed lists); here too, nothing else is drawn
+      const what = x.kind === 'glossary' ? 'Glossary pass' : ADM_HOST[x.platform] || 'Video';
+      const why = x.reason == null || x.reason === '' ? '' : /^[a-z_]{1,32}$/.test(String(x.reason)) ? String(x.reason) : 'other';
+      const sub = [admTime(x.at), x.account || 'deleted account', why !== x.outcome && why].filter(Boolean).map(esc).join(' · ');
+      return admRow(`<b>${esc(ADM_OUT[x.outcome] || x.outcome || '')}</b> · ${esc(what)}`, sub, admUsd(x.usd), x.outcome !== 'published');
+    });
+    body.innerHTML =
+      (d.paused ? '<p class="adm-state"><span class="adm-badge">Paused</span>The server takes no new link.</p>' : '') +
+      `<div class="adm-top"><div class="adm-fig"><b>${admUsd(spend.today_usd)}</b><small>Today</small></div>` +
+      `<div class="adm-fig"><b>${admUsd(spend.month_usd)}</b><small>This month</small></div>` +
+      `<div class="adm-fig"><b>${admCap(caps.month_usd)}</b><small>Monthly cap (set in the database)</small></div></div>` +
+      (cap === 0 ? '<p class="adm-state"><span class="adm-badge">Cap $0</span>The monthly cap is $0: the server makes no video.</p>'
+        : real == null ? ''
+        : `<div class="adm-bar${real >= 100 ? ' full' : real >= 80 ? ' hot' : ''}" role="progressbar" aria-label="Spent this month" aria-valuemin="0" aria-valuemax="${esc(cap)}" aria-valuenow="${esc(Math.min(month, cap))}" aria-valuetext="${esc(share)} of the monthly cap"><span style="width:${fill.toFixed(1)}%"></span></div>`) +
+      `<p class="s-foot">${share ? `${share} of the monthly cap. ` : ''}Server day cap: set on the server (default $20) · ${admCap(caps.account_day_usd)} a day per account · ${admCap(caps.video_usd)} kept for one video.</p>` +
+      admGroup('Videos', [admRow('Published', '', esc(vids('published'))), admRow('Failed', '', esc(vids('failed'))), admRow('In progress', '', esc(vids('in_progress')))], '') +
+      admGroup('Cost per published video, this month', [admRow('Video', '', admUsd(avg.video_usd)), admRow('With failures', '', admUsd(avg.with_failures_usd)), admRow('Glossary pass', '', admUsd(avg.glossary_usd))], '') +
+      // the month's rows all of deleted accounts (user_id null): there was activity, no account to list (Codex 7688)
+      admGroup('Accounts this month', accounts, cnt('month', 'published') + cnt('month', 'failed') > 0 || month > 0 ? 'No accounts to show.' : 'No video this month.') +
+      (leases.length ? admGroup('Working now', leases, '') : '') +
+      admGroup('Latest', recent, 'Nothing yet.');
+    const at = adm.at instanceof Date ? adm.at : new Date();
+    const two = n => String(n).padStart(2, '0'), hms = `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`;
+    foot.textContent = adm.failed ? `Couldn't refresh. Shown: ${hms}.` : `Updated ${hms}. Refreshes every 15 s while open.`;
+  };
   // P9 S: #settings and its sub-pages (#settings/<sub>), under one title; an unknown sub goes to #settings (route).
   const S_SUBS = new Map([['account', 'Account'], ['computer', 'Set up your computer'], ['shortcut', 'iPhone shortcut']]);
   const settingsSubOf = tok => tok === 'settings' ? '' : tok.startsWith('settings/') ? tok.slice(9) : null;
@@ -7587,6 +7715,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     for (const k of S_SUBS.keys()) $('s-' + k).hidden = k !== sub;
     renderUsage(); paintReelbook(); paintAppInstall(); paintInvites(); // P8 R12: « Invites left »
     paintPcHosted(); paintFeedbackRow(); readProcessing(); // P10 S4
+    paintAdminRow(); readAdmin(); // P10 S7: « Server dashboard », the owner's only
     $('shortcut-token').textContent = ''; $('shortcut-new').hidden = true; scErr(''); $('shortcut-icloud').hidden = true; loadShortcut(); // a key is shown once
     $('s-sessions').hidden = sessionsOk;
     // Old one-page sessions left on an older backend: hidden by the app, rebuilt as v2 by requeue-sessions + /reelbook.
@@ -7624,6 +7753,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   const navPage = () => {
     if (!user || !$('player').hidden) return null;
     const nbUp = id => { const th = themeById.get(id); return th ? [th.id, th.title] : ['', 'Reelbook']; };
+    if (!$('admin').hidden) return {title: 'Server dashboard', up: ['settings', 'Settings']}; // P10 S7
     if (!$('settings').hidden) return settingsSub ? {title: S_SUBS.get(settingsSub), up: ['settings', 'Settings']} : {title: 'Settings', up: ['', 'Reelbook']}; // P9 S
     if (!$('welcome').hidden) return {title: T('w.eyebrow', 'Welcome to Reelbook'), up: ['', 'Reelbook']};
     // P11 G3b: « ‹ Kitesurf » in the notebook's colour and its band, as on a sheet; no « ⋯ » menu
@@ -8613,6 +8743,13 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     const shareTok = typeof RS.shareTokenOf === 'function' ? RS.shareTokenOf(tok) : null; // an older sessions.js: no #s- route
     if (shareTok) { const kept = keptShare(); if (kept && kept.token === shareTok) dropShare(); openReceived(shareTok); if (typeof location.replace === 'function') location.replace('#'); else location.hash = ''; return; }
     if (!takeShare()) askShareInvite(); // P8 R12: a token kept through sign-in, else one the waiting list kept
+    // P10 S7: #settings/server, the owner's server dashboard (a sub-path of #settings: never a sheet's slug). A
+    // self-hosted backend (or one without rpc) never has it: back to Settings, nothing asked.
+    if (tok === 'settings/server') {
+      if (!admKey() || !sb || typeof sb.rpc !== 'function') { admClear(); leaveTo('settings'); return; }
+      // Codex pass 2 of #168 (8742): opened in a background tab, the first read waits for the front (visibilitychange)
+      renderAdmin(); show('admin'); if (document.visibilityState !== 'hidden') readAdmin(); adminPoll(); return;
+    }
     const sSub = settingsSubOf(tok); // P9 S: #settings and #settings/<sub>; an unknown sub is replaced by #settings
     if (sSub !== null) { if (tok !== 'settings' && !S_SUBS.has(sSub)) { leaveTo('settings'); return; } renderSettings(sSub); show('settings'); settleScroll(); return; }
     if (tok === 'welcome') { renderWelcome(); show('welcome'); return; }
@@ -8659,6 +8796,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     route();
     if (user && sb && !$('home').hidden) refreshQueue();
     otwPoll(); // P10 S4: a page without the list stops the reads
+    adminPoll(); // P10 S7: leaving #settings/server stops its reads
   });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && user && !$('home').hidden) refreshQueue(); });
 
@@ -8677,7 +8815,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       if (authSubscription) authSubscription.unsubscribe();
       authSubscription = null;
       booted = identity; peeked = false; proc = null;
-      recvDrop(); kindDrop(); glDrop(); resetQueue(); sb = null; user = null; sheets = []; bySlug = new Map(); setSessions([]); copyingSlugs = new Set(); sessionsOk = true; v1Hidden = 0; notesIndex = new Set(); noteBodies = new Map(); noteEdits.clear(); practiceOk = false; lastDone = new Map(); levels = new Map(); levelsOk = false; tech = null; practiceGen++; pageLog = null; ended = null; storyReset(); signed.clear(); cache.clear(); loadError = '';
+      admDrop(); recvDrop(); kindDrop(); glDrop(); resetQueue(); sb = null; user = null; sheets = []; bySlug = new Map(); setSessions([]); copyingSlugs = new Set(); sessionsOk = true; v1Hidden = 0; notesIndex = new Set(); noteBodies = new Map(); noteEdits.clear(); practiceOk = false; lastDone = new Map(); levels = new Map(); levelsOk = false; tech = null; practiceGen++; pageLog = null; ended = null; storyReset(); signed.clear(); cache.clear(); loadError = '';
     }
     // L27: a visitor's demo creates no Supabase client; a device with an account kept starts it as usual (its own
     // sheet « demo » may live at #demo, and the banner leads back to it).
@@ -8712,7 +8850,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
           peeked = false; // another user, or a session removed (revoked): handled as a change below
         }
         const changed = (next && next.id) !== (user && user.id);
-        if (changed) fbReset(); // P10 S4 (Codex pass 1 of #160): nothing of the last account's feedback stays
+        if (changed) { fbReset(); admDrop(); } // P10 S4 (Codex pass 1 of #160), S7: nothing of the last account's feedback or dashboard stays
         if (changed && user) clearUserCache(user.id); // signed out (button, reset, revoked session) or another account
         user = next;
         if (changed) { recvDrop(); kindDrop(); glDrop(); resetQueue(); sheets = []; bySlug = new Map(); setSessions([]); copyingSlugs = new Set(); sessionsOk = true; v1Hidden = 0; notesIndex = new Set(); noteBodies = new Map(); noteEdits.clear(); practiceOk = false; lastDone = new Map(); levels = new Map(); levelsOk = false; tech = null; practiceGen++; pageLog = null; ended = null; storyReset(); signed.clear(); cache.clear(); loadError = ''; }

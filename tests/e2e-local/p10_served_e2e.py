@@ -402,7 +402,7 @@ def waiting_and_handover(U, T, day_cap):
 def main():
     for d in (HOOKS, WORK / "home"):
         d.mkdir(parents=True, exist_ok=True)
-    section("1-2. accounts, beta_settings, the owner's override, the worker's key")
+    section("1-2. accounts, beta_settings, the owner's override, the worker's key, the server started")
     U = {k: admin_user(f"{k}@e2e.test") for k in ("owner", "a", "b", "c")}
     T = {k: login(f"{k}@e2e.test") for k in U}
     sql("insert into public.beta_settings default values on conflict (id) do nothing")
@@ -418,6 +418,9 @@ def main():
     sign_token(WORK / "worker.token")
     sql(f"insert into public.worker_keys (kid, note) values ('{KID}', 'e2e local')")
     tok_w = (WORK / "worker.token").read_text().strip()
+    paused = sql("select paused from public.worker_settings")
+    ok(paused == "t", "a new base: worker_settings born paused (a replay never starts the server)", paused)
+    sql("update public.worker_settings set paused = false")                    # the owner starts the server
 
     section("4. links queued from the start: C's (not served) and A's YouTube (the computer's)")
     rid_c = add_link(T["c"], IG.format("EXAMPLE0103"))

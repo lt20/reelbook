@@ -29,6 +29,9 @@ try {
   await su.query(schema); ok(true, 'schema.sql, first run');
   await su.query(schema); ok(true, 'schema.sql, second run (replayed whole)');
   ok(warn.filter(w => /^reelbook:/.test(w)).length === 0, 'no reelbook warning (the role and its grants were made)', warn);
+  ok((await su.query(`select paused from public.worker_settings`)).rows[0]?.paused === true,
+    'a new base: worker_settings is born paused (Codex 3743 on #168: a replay never starts the server)');
+  await su.query(`update public.worker_settings set paused = false`);   // the owner starts the server
 
   // ---- data -------------------------------------------------------------------------------------------------
   const U = {};
@@ -1061,6 +1064,24 @@ try {
      Number((await su.query(`select month_cap_usd from public.worker_settings`)).rows[0].month_cap_usd) === 780, 'replay: worker_settings kept, one row');
   ok((await su.query(`select paused from public.worker_settings`)).rows[0]?.paused === true, 'B17 (1708): replay: the owner\'s stop (paused) is kept');
   await su.query(`update public.worker_settings set paused = false`);
+  {   // Codex 3743 on #168: a whole replay never restarts a stopped server nor overwrites a setting
+    const cols = `paused, month_cap_usd::text m, account_day_cap_usd::text d, video_cap_usd::text v, max_attempts`;
+    const kept = (await su.query(`select * from public.worker_settings`)).rows[0];   // put back at the end
+    await su.query(`update public.worker_settings set paused = true, month_cap_usd = 300, account_day_cap_usd = 2.5,
+                    video_cap_usd = 1.25, max_attempts = 3`);
+    const before = (await su.query(`select ${cols} from public.worker_settings`)).rows;
+    await su.query(schema);
+    const after = (await su.query(`select ${cols} from public.worker_settings`)).rows;
+    ok(JSON.stringify(after) === JSON.stringify(before) && after[0].paused === true && after[0].m === '300.00',
+      'replay over a stopped server with its own caps (300 / 2.50 / 1.25 / 3): row unchanged, still paused', { before, after });
+    await su.query(`delete from public.worker_settings`);   // a base without the row: the server makes nothing
+    await su.query(schema);
+    const born = (await su.query(`select ${cols} from public.worker_settings`)).rows;
+    ok(born.length === 1 && born[0].paused === true && born[0].m === '780.00',
+      'replay over a base without the row: the row comes back paused (the stopped server stays stopped)', born);
+    await su.query(`update public.worker_settings set paused = $1, month_cap_usd = $2, account_day_cap_usd = $3,
+                    video_cap_usd = $4, max_attempts = $5`, [kept.paused, kept.month_cap_usd, kept.account_day_cap_usd, kept.video_cap_usd, kept.max_attempts]);
+  }
 
   // ---- 19. S1b: the glossary write in one piece (glossary_put, worker_glossary_put) ---------------------------------
   {   // a block: its names are its own
@@ -1936,6 +1957,174 @@ try {
   const sd = (await su.query(`select p.proname, p.prosecdef, p.proconfig from pg_proc p where p.pronamespace = 'public'::regnamespace
      and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback', 'glossary_put'))`)).rows;
   ok(sd.length === 50 && sd.every(f => f.prosecdef && (f.proconfig || []).includes('search_path=""')), 'all 50 new functions (S1b: eight more, S1c: three, S1d: two): security definer, search_path empty', sd.filter(f => !f.prosecdef || !(f.proconfig || []).includes('search_path=""')).map(f => f.proname).concat([sd.length]));
+  // ---- 22. S7: the owner's dashboard (owner_dashboard) ------------------------------------------------------------
+  // One transaction on its own connection, rolled back at the end: the ledger and the claims emptied, a known set of
+  // rows, the function called as the owner, as other accounts, as anon, service_role and the worker. Days and months in
+  // UTC; on the 1st of a month the rows « earlier this month » are today's too (the expected figures follow). Every row
+  // is strictly before the owner's at now(), whatever the hour (Codex pass 1 of #168, run.mjs:1971): the month's rows
+  // sit between the month's start and now(), today's between the day's start and now(), and the transaction never
+  // starts in the first two seconds of a day (it waits them out).
+  {
+    const d = await conn();
+    const early = (await d.query(`select now() - (date_trunc('day', now() at time zone 'utc') at time zone 'utc') < interval '2 seconds' e`)).rows[0].e;
+    if (early) await d.query('select pg_sleep(2.5)');
+    const call = async (claims, role = 'authenticated') => {
+      await d.query('savepoint s7');
+      try {
+        await d.query(`set local role ${role}`);
+        await d.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(claims)]);
+        const r = (await d.query('select public.owner_dashboard() r')).rows[0].r;
+        await d.query('release savepoint s7'); await d.query('reset role');
+        return r;
+      } catch (e) { await d.query('rollback to savepoint s7'); await d.query('reset role'); return { code: e.code }; }
+    };
+    const no = r => JSON.stringify(r) === '{"ok":false}';
+    await d.query('begin');
+    await d.query('delete from public.processing_ledger'); await d.query('delete from public.request_claims');
+    // Codex pass 1 of #168, attention 3751: the owner is the row marked owner, not the note « exempt: maintainer »
+    const owner0 = (await d.query(`select owner from public.account_quotas where user_id = $1`, [U.owner])).rows[0].owner;
+    ok(owner0 === false, 'S7 account_quotas.owner: false on every row the column was added to', owner0);
+    ok(no(await call({ sub: U.owner, role: 'authenticated' })), 'S7 « exempt: maintainer » alone (served true): {ok: false}');
+    // the operator's line, as documented (schema.sql, PR « Laurent's part »; Codex pass 3 of #168, 3725): it works with
+    // or without an account_quotas row and keeps the quotas, served and the note
+    const OWN = `insert into public.account_quotas (user_id, owner) select id, true from auth.users where email = $1 on conflict (user_id) do update set owner = true returning user_id, owner`;
+    const own = (await d.query(OWN, ['owner@x.test'])).rows;
+    const kept = (await d.query(`select note, served, max_videos_per_month m, max_requests_per_day r from public.account_quotas where user_id = $1`, [U.owner])).rows[0];
+    ok(own.length === 1 && own[0].user_id === U.owner && own[0].owner === true
+       && kept.note === 'exempt: maintainer' && kept.served === true && kept.m === 1000 && kept.r === 1000,
+      'S7 the owner\'s line on an existing row: one row back (user_id, owner true), its quotas, served and note kept', [own, kept]);
+    await d.query('savepoint norow');
+    await d.query(`update public.account_quotas set owner = false where user_id = $1`, [U.owner]);
+    await d.query(`delete from public.account_quotas where user_id = $1`, [U.s]);
+    const own2 = (await d.query(OWN, ['s@x.test'])).rows;
+    const made = (await d.query(`select owner, note, served, max_videos_per_month m, max_requests_per_day r, max_sheets ms, max_storage_mb mb
+       from public.account_quotas where user_id = $1`, [U.s])).rows[0];
+    ok(own2.length === 1 && own2[0].user_id === U.s && own2[0].owner === true && made.owner === true && made.note === null
+       && made.served === null && made.m === 10 && made.r === null && made.ms === null && made.mb === null,
+      'S7 the owner\'s line on an account without a row: one row back, the defaults kept (10 videos a month, served by the rule)', [own2, made]);
+    ok((await call({ sub: U.s, role: 'authenticated' })).ok === true, 'S7 an owner without a quota row before: ok');
+    ok((await d.query(OWN, ['nobody@x.test'])).rows.length === 0, 'S7 the owner\'s line with an unknown email: no row back');
+    await d.query('rollback to savepoint norow');
+    await d.query(`update public.worker_settings set month_cap_usd = 780, account_day_cap_usd = 3, video_cap_usd = 1.50, paused = true`);
+    const first = (await d.query(`select date_trunc('day', now() at time zone 'utc') = date_trunc('month', now() at time zone 'utc') f`)).rows[0].f;
+    const D = `(date_trunc('day', now() at time zone 'utc') at time zone 'utc')`, M = `(date_trunc('month', now() at time zone 'utc') at time zone 'utc')`;
+    const today = k => `greatest(${D}, now() - interval '${k} minutes')`;
+    const led = (uid, at, outcome, usd, extra = {}) => d.query(
+      `insert into public.processing_ledger (attempt, user_id, request_id, at, outcome, reason, usd, platform, kind)
+       values (gen_random_uuid(), $1, gen_random_uuid(), ${at}, $2, $3, $4, $5, $6)`,
+      [uid, outcome, extra.reason ?? null, usd, extra.platform ?? 'instagram', extra.kind ?? 'video']);
+    await led(U.a, today(4), 'published', 0.50);
+    await led(U.a, `(${M} + (now() - ${M}) / 3)`, 'published', 0.70);           // earlier this month (today on the 1st)
+    await led(U.a, today(3), 'published', 0.20, { kind: 'glossary' });
+    await led(U.b, today(2), 'failed', 0.30, { reason: 'processing_failed', platform: 'tiktok' });
+    await led(U.b, `${M} - interval '1 day'`, 'published', 0.60);                    // last month
+    await led(null, `(${M} + (now() - ${M}) / 2)`, 'published', 1.00);              // a deleted account
+    // Codex pass 1 of #168, 3785: a row holding free text in platform and reason (last month: no figure changes)
+    await led(U.b, `${M} - interval '2 days'`, 'failed', 0, { reason: 'see https://t.co/x', platform: 'https://t.co/x' });
+    await led(U.owner, 'now()', 'too_long', 0, { reason: 'too_long', platform: 'youtube' });
+    const claim = (uid, at, until) => d.query(`insert into public.request_claims (request_id, user_id, attempt, claimed_at, lease_until)
+       values (gen_random_uuid(), $1, gen_random_uuid(), ${at}, ${until})`, [uid]);
+    await claim(U.a, today(1), `now() + interval '5 minutes'`);                     // live, today
+    await claim(U.owner, `${M} - interval '2 days'`, `now() + interval '1 minute'`); // live, claimed last month
+    await claim(U.b, today(5), 'null');                                              // ended
+    await claim(U.e, today(6), `now() - interval '1 second'`);                       // run out
+
+    const r = await call({ sub: U.owner, role: 'authenticated' });
+    const n = x => x === null || x === undefined ? x : Number(x);
+    ok(r.ok === true && r.paused === true, 'S7 owner: ok, paused', r);
+    ok(n(r.caps.month_usd) === 780 && !('day_usd' in r.caps) && n(r.caps.account_day_usd) === 3 && n(r.caps.video_usd) === 1.5,
+      'S7 owner: caps 780 / 3 / 1.50; no server day cap (worker.env, unknown to the base: Codex 3793)', r.caps);
+    ok(n(r.spend.today_usd) === (first ? 2.7 : 1.0) && n(r.spend.month_usd) === 2.7,
+      `S7 owner: spend today ${first ? '2.70 (the 1st of the month)' : '1.00'}, month 2.70 (glossary and failures in, last month out)`, r.spend);
+    const vv = p => [r.videos[p].published, r.videos[p].failed, r.videos[p].in_progress].join('/');
+    ok(vv('today') === `${first ? 3 : 1}/1/1` && vv('month') === '3/1/1',
+      'S7 owner: videos published / failed / in progress, today and this month (glossary rows, too_long and ended leases out)', r.videos);
+    ok(n(r.average.video_usd) === 0.7333 && n(r.average.with_failures_usd) === 0.8333 && n(r.average.glossary_usd) === 0.0667,
+      'S7 owner: per published video 0.7333, with failures 0.8333, glossary apart 0.0667', r.average);
+    const s8 = k => String(U[k]).slice(0, 8);
+    ok(JSON.stringify(r.accounts.map(a => [a.id, a.videos, n(a.usd)])) === JSON.stringify([[s8('a'), 2, 1.4], [s8('b'), 0, 0.3], [s8('owner'), 0, 0]]),
+      'S7 owner: the month\'s accounts, the most spent first, 8 characters each', r.accounts);
+    ok(r.accounts.every(a => typeof a.last_at === 'string'), 'S7 owner: each account has its last passage');
+    ok(r.recent.length === 8 && r.recent[0].account === s8('owner') && r.recent[0].outcome === 'too_long' && r.recent[0].platform === 'youtube'
+       && r.recent.some(x => x.account === null && n(x.usd) === 1)
+       && r.recent.every(x => ['at', 'account', 'outcome', 'reason', 'usd', 'platform', 'kind'].every(k => k in x))
+       && r.recent.every((x, i, a) => i === 0 || new Date(a[i - 1].at) >= new Date(x.at)),
+      'S7 owner: the last ledger rows, newest first, with their seven fields (a deleted account: null)', r.recent);
+    const odd = r.recent[r.recent.length - 1];
+    ok(odd.platform === 'other' && odd.reason === 'other' && odd.outcome === 'failed',
+      'S7 owner: a platform or a reason outside the known codes is « other » (Codex 3785)', odd);
+    ok(r.recent.every(x => x.platform === null || ['instagram', 'tiktok', 'youtube', 'facebook', 'other'].includes(x.platform)),
+      'S7 owner: every platform in the closed list', r.recent.map(x => x.platform));
+    ok(r.recent.some(x => x.reason === 'processing_failed') && r.recent.some(x => x.reason === 'too_long'),
+      'S7 owner: known reasons kept as they are', r.recent.map(x => x.reason));
+    ok(JSON.stringify(r.leases.map(l => l.account)) === JSON.stringify([s8('owner'), s8('a')]) && r.leases.every(l => l.since && l.until),
+      'S7 owner: the live leases only, the oldest first', r.leases);
+    const txt = JSON.stringify(r);
+    ok(!txt.includes('@') && !txt.includes(String(U.a)) && !/https?:/.test(txt), 'S7 owner: no email, no whole uuid, no URL in the answer');
+    for (let i = 0; i < 25; i++) await led(U.a, `now() - interval '${10 + i} seconds'`, 'retry', 0.01);
+    ok((await call({ sub: U.owner, role: 'authenticated' })).recent.length === 20, 'S7 owner: 20 recent rows at most');
+    // Codex pass 2 of #168, 3767: « Video » as `reelbook-ctl report` (avg_usd_published): every attempt of a request
+    // that published, grouped by request; a « Redo » is no video. One request: a 0.20 attempt, then published at 0.50
+    // (0.70 for that video); a Redo published at 0.40 (left out). (0.50 + 0.70 + 1.00 + 0.70) / 4 = 0.725.
+    await d.query(`insert into public.processing_ledger (attempt, user_id, request_id, at, outcome, usd, kind, redo) values
+       (gen_random_uuid(), $1, $2, ${M} + (now() - ${M}) * 0.97, 'retry', 0.20, 'video', null),
+       (gen_random_uuid(), $1, $2, ${M} + (now() - ${M}) * 0.98, 'published', 0.50, 'video', null),
+       (gen_random_uuid(), $1, gen_random_uuid(), ${M} + (now() - ${M}) * 0.99, 'published', 0.40, 'video', 'squat')`, [U.a, crypto.randomUUID()]);
+    // (between the month's start and now(), as the other rows: never last month, even the 1st at 00:00; Codex pass 3, 2051)
+    const av = (await call({ sub: U.owner, role: 'authenticated' })).average;
+    ok(n(av.video_usd) === 0.725,
+      'S7 owner: « Video » = a published request\'s attempts together (0.20 + 0.50), a Redo left out: 0.725, as report.py (Codex 3767)', av);
+    // Codex pass 3 of #168, 3777: one definition of a published video for every figure. Published at 1.00 $, then a
+    // Redo at 0.20 $: Published 1, Video 1.00, With failures 1.20 (the Redo's dollars), spend 1.20, the account 1 video.
+    await d.query('delete from public.processing_ledger');
+    const R = crypto.randomUUID();
+    const vid = (rid, k, outcome, usd, redo) => d.query(`insert into public.processing_ledger (attempt, user_id, request_id, at, outcome, usd, kind, redo)
+       values (gen_random_uuid(), $1, $2, ${today(k)}, $3, $4, 'video', $5)`, [U.a, rid, outcome, usd, redo]);
+    await vid(R, 3, 'published', 1.00, null);
+    await vid(crypto.randomUUID(), 2, 'published', 0.20, 'squat');
+    const rr = await call({ sub: U.owner, role: 'authenticated' });
+    const vr = p => [rr.videos[p].published, rr.videos[p].failed].join('/');
+    ok(vr('today') === '1/0' && vr('month') === '1/0' && n(rr.average.video_usd) === 1 && n(rr.average.with_failures_usd) === 1.2
+       && n(rr.average.glossary_usd) === 0 && n(rr.spend.month_usd) === 1.2
+       && JSON.stringify(rr.accounts.map(a => [a.id, a.videos, n(a.usd)])) === JSON.stringify([[s8('a'), 1, 1.2]]),
+      'S7 owner: published 1.00 then a Redo 0.20: Published 1, Video 1.00, With failures 1.20, spend 1.20, the account 1 video', rr);
+    // a second Redo that fails, and the video's published row replayed under another attempt: still one video, no failure
+    await vid(crypto.randomUUID(), 1, 'failed', 0.10, 'squat');
+    await vid(R, 1, 'published', 0, null);
+    const r3 = await call({ sub: U.owner, role: 'authenticated' });
+    ok([r3.videos.month.published, r3.videos.month.failed].join('/') === '1/0' && n(r3.average.video_usd) === 1
+       && n(r3.average.with_failures_usd) === 1.3 && n(r3.spend.month_usd) === 1.3 && r3.accounts[0].videos === 1,
+      'S7 owner: a failed Redo is no failed video, a request published twice one video (with failures 1.30)', r3);
+
+    for (const k of ['a', 'b', 'q', 'e']) ok(no(await call({ sub: U[k], role: 'authenticated' })), `S7 not the owner (${k}): {ok: false}`);
+    ok(no(await call({ role: 'authenticated' })), 'S7 no account (no sub): {ok: false}');
+    // one owner at most (account_quotas_one_owner): a second row marked owner is refused
+    await d.query(`insert into public.account_quotas (user_id) values ($1) on conflict (user_id) do nothing`, [U.a]);
+    await d.query('savepoint two');
+    let dup = null; try { await d.query(`update public.account_quotas set owner = true where user_id = $1`, [U.a]); } catch (e) { dup = e.code; }
+    await d.query('rollback to savepoint two');
+    ok(dup === '23505', 'S7 a second owner: 23505 (one owner at most)', dup);
+    ok(no(await call({ sub: U.a, role: 'authenticated' })), 'S7 after the refused second owner, a: still {ok: false}');
+    await d.query(`update public.account_quotas set served = null, note = null where user_id = $1`, [U.owner]);
+    ok((await call({ sub: U.owner, role: 'authenticated' })).ok === true, 'S7 owner true, whatever served and the note: the owner');
+    await d.query(`update public.account_quotas set owner = false, served = true, note = 'exempt: maintainer' where user_id = $1`, [U.owner]);
+    ok(no(await call({ sub: U.owner, role: 'authenticated' })), 'S7 owner false again: {ok: false}');
+    await d.query(`update public.account_quotas set owner = true where user_id = $1`, [U.owner]);
+    await d.query(`delete from public.worker_settings`);
+    const nr = await call({ sub: U.owner, role: 'authenticated' });
+    ok(nr.ok === true && nr.paused === true && nr.caps.month_usd === null, 'S7 no worker_settings row: paused, caps unknown', nr.caps);
+    ok((await call({ sub: U.owner, role: 'anon' }, 'anon')).code === '42501', 'S7 anon: 42501');
+    ok((await call({ sub: U.owner, role: 'service_role' }, 'service_role')).code === '42501', 'S7 service_role: 42501');
+    ok((await call({ role: 'reelbook_worker', kid: 'key-hostinger-1' }, 'reelbook_worker')).code === '42501', 'S7 the worker\'s role: 42501');
+    await d.query('rollback');
+    const g = (await su.query(`select p.prosecdef, p.proconfig, p.provolatile,
+        has_function_privilege('authenticated', p.oid, 'execute') au, has_function_privilege('anon', p.oid, 'execute') an,
+        has_function_privilege('service_role', p.oid, 'execute') sr, has_function_privilege('reelbook_worker', p.oid, 'execute') wk
+        from pg_proc p where p.oid = 'public.owner_dashboard()'::regprocedure`)).rows[0];
+    ok(g.prosecdef && (g.proconfig || []).includes('search_path=""') && g.provolatile === 's' && g.au && !g.an && !g.sr && !g.wk,
+      'S7 owner_dashboard: security definer, search_path empty, stable, authenticated only', g);
+    ok((await su.query(`select count(*)::int n from public.worker_settings`)).rows[0].n === 1, 'S7 rolled back: worker_settings has its row again');
+  }
   const mem = (await su.query(`select pg_has_role('authenticator', 'reelbook_worker', 'member') a, pg_has_role('reelbook_worker', 'anon', 'member') b,
      (select rolcanlogin from pg_roles where rolname = 'reelbook_worker') l`)).rows[0];
   ok(mem.a && mem.b && !mem.l, 'role: nologin, granted to authenticator, member of anon', mem);
