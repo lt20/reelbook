@@ -140,8 +140,8 @@ published to the hosted backend. The maintainer's server is not involved.
 
 The app has a « Send feedback » form: you write a text and may add a screenshot. It is kept in the backend with your
 account and the date, so that the maintainer can read it and answer you. The maintainer copies each one into the
-tool where they keep their task list (Notion), with Claude's help, to sort and follow it. Avoid putting
-other people's personal details in a screenshot.
+tool where they keep their task list (Notion), to sort and follow it. Avoid putting other people's personal
+details in a screenshot.
 
 How long: until it is dealt with, plus 12 months, in the backend and in the copy in the maintainer's task list. When
 your account is deleted, your feedback is deleted from the backend with it.
