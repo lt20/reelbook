@@ -1777,15 +1777,19 @@ alter table public.account_quotas add column if not exists served boolean;   -- 
 -- changed by the owner (update public.worker_settings set month_cap_usd = …). Without the row the server makes nothing.
 -- To stop the server: update public.worker_settings set paused = true. Never delete the row: a later replay of this
 -- file makes it again, with paused false. A replay inserts the row only when there is none and never touches paused.
+-- video_cap_usd (S1c): what one video may cost (decision 12, the worker's per-video cap); the server takes a link only
+-- while the month has that much left under month_cap_usd, as the worker itself checks (so the 780 $ hold).
 create table if not exists public.worker_settings (
   id                  boolean primary key default true check (id),
   month_cap_usd       numeric(10, 2) not null default 780 check (month_cap_usd >= 0),   -- the whole server, per calendar month (UTC)
   account_day_cap_usd numeric(10, 2) not null default 3 check (account_day_cap_usd >= 0), -- one account, per day (UTC)
   max_attempts        int not null default 4 check (max_attempts between 1 and 10),     -- claims of one link per round
   paused              boolean not null default false,                                    -- true: the server takes no link
+  video_cap_usd       numeric(10, 2) not null default 1.50 check (video_cap_usd >= 0),  -- room kept for one more video (S1c)
   updated_at          timestamptz not null default now()
 );
 alter table public.worker_settings add column if not exists paused boolean not null default false;
+alter table public.worker_settings add column if not exists video_cap_usd numeric(10, 2) not null default 1.50 check (video_cap_usd >= 0);
 alter table public.worker_settings enable row level security;
 revoke all on public.worker_settings from anon, authenticated, service_role;
 insert into public.worker_settings (id) values (true) on conflict (id) do nothing;
@@ -1872,6 +1876,7 @@ alter table public.processing_ledger add column if not exists wrote_themes text[
 alter table public.processing_ledger add column if not exists glossary_of uuid;
 create index if not exists processing_ledger_at_idx on public.processing_ledger (at);
 create index if not exists processing_ledger_user_idx on public.processing_ledger (user_id, at);
+create index if not exists processing_ledger_request_idx on public.processing_ledger (request_id, at);   -- p10_to_computer (S1c)
 alter table public.processing_ledger enable row level security;
 revoke all on public.processing_ledger from anon, authenticated, service_role;
 
@@ -2189,6 +2194,38 @@ begin
       'used', public.p10_used(r.user_id), 'limit', public.p10_limit(r.user_id)));
 end $$;
 
+-- The server's spend of the calendar month (UTC): the whole ledger, glossary passes included (decision 28).
+create or replace function public.p10_month_spent() returns numeric
+language sql stable security definer set search_path = '' as $$
+  select coalesce(sum(l.usd), 0) from public.processing_ledger l
+    where l.at >= date_trunc('month', now() at time zone 'utc') at time zone 'utc'
+$$;
+
+-- Has this account spent its cap of the day (UTC)?
+create or replace function public.p10_day_capped(uid uuid, day_cap numeric) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select coalesce(sum(l.usd), 0) >= day_cap from public.processing_ledger l
+    where l.user_id = uid and l.at >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'
+$$;
+
+-- Why the server takes no link now (S1c): the one answer of worker_claim (uid null: the whole server) and of
+-- my_processing (an account), the widest first:
+--   'paused'     worker_settings.paused, or no settings row (the server makes nothing);
+--   'month_cap'  the month's spend reached month_cap_usd, or what is left of it is under video_cap_usd;
+--   'day_cap'    (uid given) this account's spend of the day reached account_day_cap_usd;
+--   null         none of these (the account's monthly videos are my_processing's used and limit).
+create or replace function public.p10_waiting(uid uuid) returns text
+language plpgsql stable security definer set search_path = '' as $$
+declare s public.worker_settings; spent numeric;
+begin
+  select * into s from public.worker_settings w where w.id;
+  if not found or s.paused then return 'paused'; end if;
+  spent := public.p10_month_spent();
+  if spent >= s.month_cap_usd or s.month_cap_usd - spent < s.video_cap_usd then return 'month_cap'; end if;
+  if uid is not null and public.p10_day_capped(uid, s.account_day_cap_usd) then return 'day_cap'; end if;
+  return null;
+end $$;
+
 -- May the server take one more link of this account now? Served, no live lease of the account (one link at a time per
 -- account: its photo room, its slugs and its free « Redo » are decided by one attempt at a time), under its spend of
 -- the day, and under its monthly limit (the first « Redo » of a page that exists is free, so it passes the limit).
@@ -2198,10 +2235,7 @@ declare o record;
 begin
   if not public.served(uid) then return false; end if;
   if exists (select 1 from public.request_claims k where k.user_id = uid and k.lease_until > now()) then return false; end if;
-  if (select coalesce(sum(l.usd), 0) from public.processing_ledger l
-      where l.user_id = uid and l.at >= date_trunc('day', now() at time zone 'utc') at time zone 'utc') >= day_cap then
-    return false;
-  end if;
+  if public.p10_day_capped(uid, day_cap) then return false; end if;
   if public.p10_used(uid) < public.p10_limit(uid) then return true; end if;
   select * into o from public.p10_redo_own(uid, p_note, p_slug);
   return o.redo is not null and not exists (select 1 from public.processing_ledger l
@@ -2214,11 +2248,18 @@ language sql immutable security definer set search_path = '' as $$
   select lower(substring(p_url from '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?([^/?#:]+)'))
 $$;
 
--- A link the server handed to the computer (Codex 2087): its last end in the ledger is a final error needs_computer.
--- Put back in the queue (« Do it on my computer »), it stays for `rb.py claim`: the server opens no new round on it.
+-- A link left to the computer: the server never takes it, nor opens a new round on it, nor shows it as an error. Either
+-- its last end in the ledger is a final error needs_computer (Codex 2087) or too_long (decision 18; S1c), put back in
+-- the queue by « Do it on my computer »; or it is queued with the reason needs_computer or too_long, with or without a
+-- ledger row (S1c): the app hands it over with its reason kept, and an older link the Mac's CLI marked needs_computer
+-- has no row at all (Codex 4770 on #160). It stays queued, so `rb.py queue` lists it and `rb.py claim` takes it.
+-- A last end too_long is enough by itself, whatever its reason (null included: Codex 2260 on #163).
 create or replace function public.p10_to_computer(rid uuid) returns boolean
 language sql stable security definer set search_path = '' as $$
-  select coalesce((select l.outcome = 'failed' and l.reason = 'needs_computer' from public.processing_ledger l
+  select coalesce((select r.status = 'queued' and r.reason in ('needs_computer', 'too_long') from public.requests r
+                   where r.id = rid), false)
+      or coalesce((select l.outcome = 'too_long' or (l.outcome = 'failed' and l.reason in ('needs_computer', 'too_long'))
+                   from public.processing_ledger l
                    where l.request_id = rid and l.glossary_of is null   -- the video's, not a glossary row (Codex 3267 on #161)
                    order by l.at desc, l.attempt limit 1), false)
 $$;
@@ -2229,8 +2270,8 @@ $$;
 create or replace function public.worker_claim(p_attempt uuid, p_lease_s int, p_skip_hosts text[] default '{}')
 returns jsonb
 language plpgsql volatile security definer set search_path = '' as $$
-declare s public.worker_settings; c public.request_claims; rid uuid; uid uuid; spent numeric; skip text[]; now_ts timestamptz;
-  lease int := least(greatest(coalesce(p_lease_s, 600), 30), 1800); busy uuid[] := '{}'; o record; q public.requests;
+declare s public.worker_settings; c public.request_claims; rid uuid; uid uuid; skip text[]; now_ts timestamptz;
+  v_stop text; lease int := least(greatest(coalesce(p_lease_s, 600), 30), 1800); busy uuid[] := '{}'; o record; q public.requests;
 begin
   perform public.p10_worker_kid();
   if p_attempt is null then raise exception using errcode = '22023', message = 'worker: attempt required'; end if;
@@ -2253,11 +2294,12 @@ begin
   perform public.p10_sweep();
   select * into s from public.worker_settings w where w.id;
   if not found then return jsonb_build_object('ok', true, 'request', null, 'stop', 'no_settings'); end if;
-  if s.paused then return jsonb_build_object('ok', true, 'request', null, 'stop', 'paused'); end if;
-  select coalesce(sum(l.usd), 0) into spent from public.processing_ledger l
-    where l.at >= date_trunc('month', now() at time zone 'utc') at time zone 'utc';
-  if spent >= s.month_cap_usd then
-    return jsonb_build_object('ok', true, 'request', null, 'stop', 'month_cap', 'spent_usd', spent, 'cap_usd', s.month_cap_usd);
+  -- paused, or the month's spend (with room for one more video): what my_processing says too (S1c)
+  v_stop := public.p10_waiting(null);
+  if v_stop = 'paused' then return jsonb_build_object('ok', true, 'request', null, 'stop', 'paused'); end if;
+  if v_stop = 'month_cap' then
+    return jsonb_build_object('ok', true, 'request', null, 'stop', 'month_cap', 'spent_usd', public.p10_month_spent(),
+                              'cap_usd', s.month_cap_usd);
   end if;
   -- « Try again » (the app or `rb.py` put back in the queue a link whose round the server ended): a new round, twice at
   -- most per link (goal 6); past that, the link shows the error again. Only for a served account (Codex 2062): a link an
@@ -2282,6 +2324,7 @@ begin
       where r.status = 'queued' and not (r.user_id = any (busy))
         and (k.request_id is null or (not k.errored and k.attempts < s.max_attempts and (k.not_before is null or k.not_before <= now())))
         and not exists (select 1 from unnest(skip) h where public.p10_host(r.url) = h or public.p10_host(r.url) like '%.' || h)
+        and not public.p10_to_computer(r.id)   -- a link left to the computer, claimed or not (S1c, Codex 4770 on #160)
         and public.p10_can_claim(r.user_id, r.note, r.slug, s.account_day_cap_usd)
       order by (select max(k2.claimed_at) from public.request_claims k2 where k2.user_id = r.user_id) asc nulls first,
                r.created_at, r.id
@@ -2512,6 +2555,11 @@ end $$;
 -- The request is closed (done, its slug: the session's, or the sheet's) and its cost written; it counts as a video
 -- unless it is the first « Redo » of a page that exists, published over that page. Answers {ok, outcome: 'published',
 -- counted, slug, used, limit} (kept with the attempt for a replay) or {ok: false, error}.
+-- A session only (S1c, Codex pass 3 on #162): the « Redo » of a session may publish "sheets": [] with that session
+-- (its title, order, doses…) when every item it names is in the page's read_only (exercises from other videos): the
+-- session is updated, no sheet is written, and a session thumbnail left out keeps the one it has. On a « Redo » with
+-- sheets too, a thumbnail left out keeps the cover, but one of a rewritten sheet whose new version no longer shows it.
+-- A session thumbnail sent as "" empties the cover (the first exercise's photo shows), sheets or not.
 create or replace function public.worker_publish(p_request uuid, p_attempt uuid, p_doc jsonb, p_cost jsonb default '{}')
 returns jsonb
 language plpgsql volatile security definer set search_path = '' as $$
@@ -2558,7 +2606,10 @@ begin
   -- the document
   sh := case when jsonb_typeof(p_doc->'sheets') = 'array' then p_doc->'sheets' end;
   ses := case when jsonb_typeof(p_doc->'session') = 'object' then p_doc->'session' end;
-  if sh is null or jsonb_array_length(sh) not between 1 and 30 or (p_doc ? 'session' and jsonb_typeof(p_doc->'session') <> 'null' and ses is null)
+  if sh is null or (p_doc ? 'session' and jsonb_typeof(p_doc->'session') <> 'null' and ses is null)
+     -- no sheet: only the session of this request's « Redo » (S1c); its items are checked below (written or read-only)
+     or jsonb_array_length(sh) not between (case when o.session is not null and ses->>'slug' is not distinct from o.session
+                                                 then 0 else 1 end) and 30
      or exists (select 1 from jsonb_array_elements(sh) e where jsonb_typeof(e) <> 'object'
                 or jsonb_typeof(e->'slug') is distinct from 'string' or not public.p10_slug_ok(e->>'slug', o.sheets)
                 or coalesce(e->>'kind', 'sheet') <> 'sheet'
@@ -2573,7 +2624,7 @@ begin
   if exists (select 1 from jsonb_array_elements(sh) x where (x->>'slug') = any (v_ro)) then
     return jsonb_build_object('ok', false, 'error', 'bad_doc', 'message', 'a sheet of the session from another video is read-only');
   end if;
-  select array_agg(x->>'slug') into slugs from jsonb_array_elements(sh) x;
+  select coalesce(array_agg(x->>'slug'), '{}') into slugs from jsonb_array_elements(sh) x;
   select coalesce(array_agg(w.slug), '{}') into v_decl from public.worker_slugs w
     where w.user_id = c.user_id and w.request_id = p_request and w.attempt = p_attempt;
   -- every sheet slug declared by this attempt's begin; a sheet of the Redo page that brings no new photo may skip it
@@ -2665,9 +2716,27 @@ begin
     if ses is not null then
       thumb := case when coalesce(ses->>'thumbnail', '') <> '' then c.user_id::text || '/' || (ses->>'thumbnail') else '' end;
       if ses->>'slug' is not distinct from o.session then
-        update public.sessions s set theme = ses->>'theme', title = ses->>'title', format = coalesce(ses->>'format', ''),
-            why = coalesce(ses->>'why', ''), key_points = coalesce(ses->'key_points', '[]'), source = public.p10_source(ses->'source', s.source),
-            origin = 'video', thumbnail = thumb, items = ses->'items'
+        -- the session's « Redo »: only what the document sends replaces the row's (Codex 2717 on #163); source key by key,
+        -- so an omitted or partial source keeps its url, and the share marks are the row's (p10_source); an old source
+        -- that is not an object is read as {} (Codex 2721, pass 2). A thumbnail sent replaces the cover; one left out
+        -- keeps it, unless it is a photo of a sheet this publish rewrites that the new version (html or card) no longer
+        -- shows: then it is emptied (Codex 2722, pass 2); one sent as "" empties it (Codex 2727, pass 3)
+        update public.sessions s set theme = ses->>'theme', title = ses->>'title', format = coalesce(ses->>'format', s.format),
+            why = coalesce(ses->>'why', s.why), key_points = coalesce(ses->'key_points', s.key_points),
+            source = case when jsonb_typeof(s.source) = 'object' then s.source else '{}'::jsonb end
+                     || public.p10_source(ses->'source', s.source),
+            thumbnail = case when thumb <> '' then thumb
+                             when ses->>'thumbnail' = '' then ''
+                             when exists (select 1 from jsonb_array_elements(sh) e
+                                          where (e->>'slug') = any (o.sheets)
+                                            and left(coalesce(s.thumbnail, ''), length(c.user_id::text || '/' || (e->>'slug') || '/img/'))
+                                                = c.user_id::text || '/' || (e->>'slug') || '/img/'
+                                            and not (substr(s.thumbnail, length(c.user_id::text || '/' || (e->>'slug') || '/img/') + 1)
+                                                     = any (public.p10_imgs(e->>'html')
+                                                            || case when e->>'thumbnail' like 'img/%' then array[substr(e->>'thumbnail', 5)]
+                                                                    else '{}' end))) then ''
+                             else s.thumbnail end,
+            items = ses->'items'
           where s.user_id = c.user_id and s.slug = o.session;
         get diagnostics n = row_count;
       else
@@ -2837,12 +2906,15 @@ begin
 end $$;
 
 -- For the app: is this account served, its videos counted this month, its limit, and when the count starts again.
--- Null when signed out.
+-- S1c: waiting, why the server takes none of its links now ('paused', 'month_cap', 'day_cap' or null: p10_waiting,
+-- what worker_claim reads); caps, what this backend knows how to do: 'too_long_handover' (a too_long link handed to the
+-- computer stays there, p10_to_computer). Null when signed out.
 create or replace function public.my_processing() returns jsonb
 language sql stable security definer set search_path = '' as $$
   select jsonb_build_object('served', public.served(auth.uid()), 'used', public.p10_used(auth.uid()),
     'limit', public.p10_limit(auth.uid()),
-    'resets_at', to_char(date_trunc('month', now() at time zone 'utc') + interval '1 month', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+    'resets_at', to_char(date_trunc('month', now() at time zone 'utc') + interval '1 month', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'waiting', public.p10_waiting(auth.uid()), 'caps', jsonb_build_array('too_long_handover'))
   where auth.uid() is not null
 $$;
 
@@ -2865,7 +2937,7 @@ begin
   if (select count(*) from public.feedback f where f.user_id = v_uid and f.created_at > now() - interval '1 hour') >= 3
      or (select count(*) from public.feedback f where f.user_id = v_uid and f.created_at > now() - interval '1 day') >= 10 then
     raise exception using errcode = 'P0001', message = 'feedback: too many',
-      hint = 'Thank you: we have your last messages. Try again later.';
+      hint = 'Thanks, we have your recent messages. You can send more later.';
   end if;
   insert into public.feedback (user_id, body, shot, context) values (v_uid, v_body, p_shot, coalesce(p_context, '{}'))
     returning feedback.id into v_id;
@@ -2886,6 +2958,9 @@ revoke execute on function public.p10_expire(public.request_claims, jsonb) from 
 revoke execute on function public.p10_sweep() from public, anon, authenticated, service_role;
 revoke execute on function public.p10_claim_payload(uuid, boolean) from public, anon, authenticated, service_role;
 revoke execute on function public.p10_can_claim(uuid, text, text, numeric) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_month_spent() from public, anon, authenticated, service_role;
+revoke execute on function public.p10_day_capped(uuid, numeric) from public, anon, authenticated, service_role;
+revoke execute on function public.p10_waiting(uuid) from public, anon, authenticated, service_role;
 revoke execute on function public.p10_host(text) from public, anon, authenticated, service_role;
 revoke execute on function public.p10_holds(uuid, uuid) from public, anon, authenticated, service_role;
 revoke execute on function public.p10_lose(uuid, uuid, jsonb) from public, anon, authenticated, service_role;

@@ -534,7 +534,8 @@ try {
     // the session and its sheets come from one video (pass 3, 1903: only those are the Redo's to rewrite)
     const src = JSON.stringify({ url: 'https://www.tiktok.com/@g7/video/1' });
     for (const s of ['old_squat', 'Ex.Two']) await su.query(`insert into public.sheets (user_id, slug, theme, "group", title, html, source) values ($1, $2, 'strength', 'Legs', $2, '<p>old</p>', $3)`, [uid, s, src]);
-    await su.query(`insert into public.sessions (user_id, slug, theme, title, items, origin, source) values ($1, 'leg-day', 'strength', 'Leg day', '[{"slug": "old_squat"}, {"slug": "Ex.Two"}]', 'video', $2)`, [uid, src]);
+    await su.query(`insert into public.sessions (user_id, slug, theme, title, items, origin, source, format, why, key_points) values ($1, 'leg-day', 'strength', 'Leg day', '[{"slug": "old_squat"}, {"slug": "Ex.Two"}]', 'video', $2, '3 rounds', 'Legs first', '["Knees out"]')`,
+      [uid, JSON.stringify({ url: 'https://www.tiktok.com/@g7/video/1', author: '@g7', platform: 'tiktok' })]);
     const r = await addReq(uid, 'https://www.tiktok.com/@g7/video/1', { note: 'Redo: fix', slug: 'session/leg-day' });
     const c = await claimOne(); const tag = c.a;
     const b = await worker('worker_publish_begin', [r, c.a, ['old_squat', 'Ex.Two', 'new-squat'], 0]);
@@ -544,6 +545,10 @@ try {
                 session: { slug: 'leg-day', theme: 'strength', title: 'Leg day 2', items: [{ slug: 'old_squat' }, { slug: 'Ex.Two' }, { slug: 'new-squat' }] } };
     const p = await worker('worker_publish', [r, c.a, d, cost]);
     ok(p.ok && p.slug === 'leg-day' && p.counted === false, 'B7 (2035): published under the old slugs (the notes keep their sheets), a free first Redo', p);
+    const ld = (await su.query(`select title, format, why, key_points, source, origin from public.sessions where user_id = $1 and slug = 'leg-day'`, [uid])).rows[0];
+    ok(ld.title === 'Leg day 2' && ld.format === '3 rounds' && ld.why === 'Legs first' && JSON.stringify(ld.key_points) === '["Knees out"]'
+       && JSON.stringify(Object.entries(ld.source).sort()) === JSON.stringify(Object.entries({ url: 'https://www.tiktok.com/@g7/video/1', author: '@g7', platform: 'tiktok' }).sort()) && ld.origin === 'video',
+      'S1c-fix (Codex 2717 on #163): a session\'s Redo with its sheets keeps what the document leaves out (source, format, why, key_points)', ld);
     const r2 = await addReq(uid, 'https://www.tiktok.com/@g7/video/2'); const c2 = await claimOne();
     const bad = [];
     for (const s of ['Bad_Slug', '../x', 'a/b', '/abs', 'old..x', 'old_squat']) bad.push((await worker('worker_publish_begin', [r2, c2.a, [s], 0])).error);
@@ -1502,6 +1507,204 @@ try {
   await su.query(`update public.worker_settings set paused = true`);
   }
 
+  // ---- 20. S1c: my_processing says why a link waits; a too-long link handed to the computer stays there -------------
+  // Each check fails on the schema of 8b3b191 (before S1c).
+  {   // a block: its names are its own
+  await clean();
+  await su.query(`update public.worker_settings set paused = false, month_cap_usd = 780, account_day_cap_usd = 100`);
+  const mpOf = async k => (await user(k, 'select public.my_processing() r'))[0].r;
+  const monthSpent = async () => Number((await su.query(`select coalesce(sum(usd), 0) s from public.processing_ledger
+     where at >= date_trunc('month', now() at time zone 'utc') at time zone 'utc'`)).rows[0].s);
+
+  // 1, 2. waiting and caps: the same answer as worker_claim's (one function for both)
+  await t('S1c waiting', async () => {
+    const w1 = await fresh('w1'); await fresh('w2');
+    const m0 = await mpOf('w1');
+    ok(m0.served === true && m0.waiting === null && JSON.stringify(m0.caps) === '["too_long_handover"]',
+      'S1c: my_processing: waiting null when nothing stops the server, caps ["too_long_handover"]', m0);
+    await su.query(`update public.worker_settings set paused = true`);
+    const cp = await claimOne();
+    const mp = await mpOf('w1');
+    ok(cp.request === null && cp.stop === 'paused' && mp.waiting === 'paused', 'S1c: paused: worker_claim stops, my_processing says paused', { cp, mp });
+    await su.query(`update public.worker_settings set paused = false`);
+    const r1 = await addReq(w1, 'https://www.tiktok.com/@w1/video/1');
+    const m = await monthSpent();
+    await su.query(`update public.worker_settings set month_cap_usd = $1`, [m + 1]);   // 1 $ left, under the 1.50 $ a video may cost
+    const cm = await claimOne(); const mm = await mpOf('w2');
+    ok(cm.request === null && cm.stop === 'month_cap' && mm.waiting === 'month_cap',
+      'S1c: 1 $ left this month, under the per-video cap: worker_claim stops month_cap, my_processing says month_cap', { cm, mm });
+    await su.query(`update public.worker_settings set month_cap_usd = $1`, [m]);
+    ok((await mpOf('w1')).waiting === 'month_cap', 'S1c: the month\'s cap reached: month_cap');
+    await su.query(`update public.worker_settings set month_cap_usd = $1`, [m + 2]);
+    ok((await mpOf('w1')).waiting === null, 'S1c: 2 $ left (a video\'s 1.50 $ fits): nothing said');
+    await su.query(`update public.worker_settings set month_cap_usd = 780, account_day_cap_usd = 3`);
+    await su.query(`insert into public.processing_ledger (attempt, user_id, outcome, usd) values ($1, $2, 'failed', 3)`, [uuid(), w1]);
+    const cd = await claimOne(); const d1 = await mpOf('w1'); const d2 = await mpOf('w2');
+    ok(cd.request === null && d1.waiting === 'day_cap' && d2.waiting === null,
+      'S1c: w1 spent its 3 $ of the day: its link waits, day_cap for w1 only (w2: null)', { cd: cd.request?.id, d1: d1.waiting, d2: d2.waiting });
+    await su.query(`update public.worker_settings set month_cap_usd = 0`);
+    const p1 = (await mpOf('w1')).waiting;
+    await su.query(`update public.worker_settings set paused = true`);
+    const p2 = (await mpOf('w1')).waiting;
+    ok(p1 === 'month_cap' && p2 === 'paused', 'S1c: one reason, the widest first: paused, then month_cap, then day_cap', [p1, p2]);
+    await su.query(`update public.worker_settings set paused = false, month_cap_usd = 780, account_day_cap_usd = 100`);
+    await su.query(`update public.requests set status = 'done' where id = $1`, [r1]);
+  });
+
+  // 3. a too_long link handed to the computer by the app (back in the queue, its reason kept)
+  await t('S1c too_long handover', async () => {
+    await clean(); const uid = await fresh('tl');
+    const r = await addReq(uid, 'https://www.tiktok.com/@tl/video/1');
+    const c = await claimOne();
+    await worker('worker_settle', [r, c.a, 'too_long', null, 'The video is 7 minutes long.', null, { usd: 0 }]);
+    await su.query(`update public.requests set status = 'queued', processed_at = null where id = $1`, [r]);   // the app: « Do it on my computer »
+    const c2 = await claimOne(); const row = await reqRow(r);
+    ok(c.request?.id === r && c2.request === null && row.status === 'queued' && row.reason === 'too_long',
+      'S1c: too_long handed to the computer (queued, reason too_long): the server never takes it again', { c2: c2.request?.id, row });
+    await su.query(`update public.request_claims set manual_retries = 2 where request_id = $1`, [r]);
+    const c3 = await claimOne();
+    ok(c3.request === null && (await reqRow(r)).status === 'queued', 'S1c: nor shown as an error after two rounds: it stays for rb.py claim', await reqRow(r));
+    await su.query(`update public.request_claims set manual_retries = 0 where request_id = $1`, [r]);
+    await su.query(`update public.requests set reason = null where id = $1`, [r]);   // its reason cleared: the ledger still says too_long
+    const c4 = await claimOne();
+    ok(c4.request === null && (await su.query('select public.p10_to_computer($1) b', [r])).rows[0].b === true,
+      'S1c: p10_to_computer reads a too_long end in the ledger as it reads needs_computer', c4.request?.id);
+    await su.query(`update public.processing_ledger set reason = null where request_id = $1`, [r]);   // the ledger row: outcome too_long, reason null
+    const c5 = await claimOne();
+    ok(c5.request === null && (await su.query('select public.p10_to_computer($1) b', [r])).rows[0].b === true,
+      'S1c-fix (Codex 2260 on #163): a last end too_long with a null reason (in the ledger and in the request) is still left to the computer', c5.request?.id);
+    await su.query(`update public.requests set status = 'done' where id = $1`, [r]);
+  });
+
+  // 4. an older link the Mac's CLI marked needs_computer (or too_long), queued, with no claim: left to the computer
+  await t('S1c 4770', async () => {
+    await clean(); const uid = await fresh('ol');
+    const a = await addReq(uid, 'https://www.instagram.com/reel/EXAMPLE4770');
+    const b = await addReq(uid, 'https://www.instagram.com/reel/EXAMPLE4771');
+    await su.query(`update public.requests set reason = 'needs_computer' where id = $1`, [a]);
+    await su.query(`update public.requests set reason = 'too_long' where id = $1`, [b]);
+    const c = await claimOne();
+    const claims = (await su.query('select count(*)::int n from public.request_claims where request_id = any($1)', [[a, b]])).rows[0].n;
+    ok(c.request === null && claims === 0 && (await reqRow(a)).status === 'queued' && (await reqRow(b)).status === 'queued',
+      'S1c (Codex 4770 on #160): queued with reason needs_computer or too_long and no claim: never taken', { c: c.request?.id, claims });
+    const seen = (await user('ol', `select id from public.requests where status = 'queued' order by created_at, id`)).map(x => x.id);
+    ok(seen.includes(a) && seen.includes(b), 'S1c (4770): both still listed by rb.py queue (status queued, read by the account)', seen);
+    const n = await addReq(uid, 'https://www.instagram.com/reel/EXAMPLE4772');
+    const d = await claimOne();
+    ok(d.request?.id === n, 'S1c (4770): the account\'s other link is taken', d.request?.id);
+    if (d.request) await worker('worker_settle', [d.request.id, d.a, 'release', null, null, 0, {}]);
+    await su.query(`update public.requests set status = 'done' where id = any($1)`, [[a, b, n]]);
+  });
+
+  // 5. send_feedback's hint when there are too many messages
+  await t('S1c feedback hint', async () => {
+    await fresh('fh');
+    for (const x of ['one', 'two', 'three']) await user('fh', 'select public.send_feedback($1)', [x]);
+    let e4 = null; try { await user('fh', `select public.send_feedback('four')`); } catch (e) { e4 = e; }
+    ok(e4 && /feedback: too many/.test(e4.message) && e4.hint === 'Thanks, we have your recent messages. You can send more later.',
+      'S1c: send_feedback, too many: the hint is « Thanks, we have your recent messages. You can send more later. »', e4 && e4.hint);
+  });
+
+  // 6. a session's Redo whose items all come from other videos (read_only): the session alone (Codex pass 3 on #162)
+  await t('S1c session only', async () => {
+    await clean(); const uid = await fresh('so');
+    await sheetRow(uid, 'so-x', { title: 'X', source: { url: 'https://www.tiktok.com/@so/video/8' } });
+    await sheetRow(uid, 'so-y', { title: 'Y', source: { url: 'https://www.tiktok.com/@so/video/9' } });
+    const soSrc = { url: 'https://www.tiktok.com/@so/video/1', author: '@so', platform: 'tiktok', share: 'kept', shared_by: 'x@y.z' };
+    await sessionRow(uid, 'so-day', ['so-x', 'so-y'], soSrc);
+    await su.query(`update public.sessions set thumbnail = $2, format = '5 rounds', why = 'Whole body', key_points = '["Slow down", "Breathe"]'
+       where user_id = $1 and slug = 'so-day'`, [uid, uid + '/so-x/img/1.jpg']);
+    const r = await addReq(uid, 'https://www.tiktok.com/@so/video/1', { note: 'Redo: new order', slug: 'session/so-day' });
+    const c = await claimOne();
+    const mine = (c.page?.sheets || []).map(s => s.slug), ro = (c.page?.read_only || []).map(s => s.slug);
+    ok(c.request?.id === r && JSON.stringify(mine) === '[]' && JSON.stringify(ro) === '["so-x","so-y"]',
+      'S1c (#162 pass 3): the claim of so-day\'s Redo: no sheet to rewrite, so-x and so-y read-only', { mine, ro });
+    const ses = { slug: 'so-day', theme: 'strength', title: 'Day, new order', items: [{ slug: 'so-y', dose: '3 x 10' }, { slug: 'so-x' }] };
+    const bad = [
+      await worker('worker_publish', [r, c.a, { sheets: [], session: { ...ses, items: [{ slug: 'so-y' }, { slug: 'so-z' }] } }, cost]),
+      await worker('worker_publish', [r, c.a, { sheets: [], session: { ...ses, slug: 'so-new' } }, cost]),
+      await worker('worker_publish', [r, c.a, { sheets: [] }, cost]),
+    ];
+    ok(bad.every(b => b.error === 'bad_doc'), 'S1c (#162): no sheet but an item neither written nor read-only, another session, or no session: bad_doc', bad);
+    const p = await worker('worker_publish', [r, c.a, { sheets: [], session: ses }, cost]);
+    const row = (await su.query(`select title, items, thumbnail, format, why, key_points, source, origin from public.sessions where user_id = $1 and slug = 'so-day'`, [uid])).rows[0];
+    ok(p.ok && p.counted === false && p.slug === 'so-day' && JSON.stringify(p.sheets) === '[]' && row.title === 'Day, new order'
+       && JSON.stringify(row.items) === '[{"dose":"3 x 10","slug":"so-y"},{"slug":"so-x"}]' && row.thumbnail === uid + '/so-x/img/1.jpg'
+       && (await sheetOf(uid, 'so-x')).title === 'X' && (await sheetOf(uid, 'so-y')).title === 'Y' && (await reqRow(r)).status === 'done',
+      'S1c (#162): the session alone is published (title, order, doses; its thumbnail kept), no sheet written, the first Redo free', { p, row });
+    ok(row.format === '5 rounds' && row.why === 'Whole body' && JSON.stringify(row.key_points) === '["Slow down","Breathe"]'
+       && JSON.stringify(Object.entries(row.source).sort()) === JSON.stringify(Object.entries(soSrc).sort()) && row.origin === 'video',
+      'S1c-fix (Codex 2717 on #163): the session alone, no source sent: source.url and every source key, format, why, key_points kept', row);
+  });
+
+  // 7. S1c-fix2 (Codex pass 2 on #163): the session's cover on a Redo with sheets (2722), an old source that is not an
+  // object (2721), a user session's Redo that sends source.author alone. The first two cover checks and the three source
+  // checks fail on the schema of 69e6014; the others guard what it already did (before and after: the PR's comments).
+  const sesRow = async (uid, slug) => (await su.query(`select thumbnail, source, origin, title from public.sessions where user_id = $1 and slug = $2`, [uid, slug])).rows[0];
+  // a Redo of <pre>-day (its sheets <pre>-a of video 1, with a1.jpg, and <pre>-b of video 8, read-only, with b1.jpg) that
+  // rewrites <pre>-a with html `html`
+  const coverRedo = async (pre, cover, html, sesExtra = {}) => {
+    await clean(); const uid = await fresh(pre);
+    const url = `https://www.tiktok.com/@${pre}/video/1`;
+    await sheetRow(uid, pre + '-a', { html: '<img src="img/a1.jpg">', thumbnail: 'img/a1.jpg', source: { url } });
+    await sheetRow(uid, pre + '-b', { html: '<img src="img/b1.jpg">', thumbnail: 'img/b1.jpg', source: { url: url.replace(/1$/, '8') } });
+    await sessionRow(uid, pre + '-day', [pre + '-a', pre + '-b'], { url });
+    await su.query(`update public.sessions set thumbnail = $3 where user_id = $1 and slug = $2`, [uid, pre + '-day', uid + '/' + cover]);
+    const r = await addReq(uid, url, { note: 'Redo: x', slug: 'session/' + pre + '-day' });
+    const c = await claimOne();
+    await worker('worker_publish_begin', [r, c.a, [pre + '-a'], 0]);
+    const h = html(c.a);
+    const p = await worker('worker_publish', [r, c.a, {
+      sheets: [doc(pre + '-a', { html: h, thumbnail: `img/${c.a}-1.jpg` }).sheets[0]],
+      session: { slug: pre + '-day', theme: 'strength', title: 'Day 2', items: [{ slug: pre + '-a' }, { slug: pre + '-b' }], ...(typeof sesExtra === 'function' ? sesExtra(c.a) : sesExtra) } }, cost]);
+    return { p, uid, a: c.a, row: await sesRow(uid, pre + '-day') };
+  };
+  await t('S1c-fix2 cover', async () => {
+    const k1 = await coverRedo('cv1', 'cv1-b/img/b1.jpg', a => `<img src="img/${a}-1.jpg">`);
+    ok(k1.p.ok && k1.row.thumbnail === k1.uid + '/cv1-b/img/b1.jpg',
+      'S1c-fix2 (Codex 2722 on #163): a Redo with sheets that leaves session.thumbnail out keeps a cover from a sheet it does not rewrite', k1);
+    const k2 = await coverRedo('cv2', 'cv2-a/img/a1.jpg', a => `<img src="img/a1.jpg"><img src="img/${a}-1.jpg">`);
+    ok(k2.p.ok && k2.row.thumbnail === k2.uid + '/cv2-a/img/a1.jpg',
+      'S1c-fix2 (2722): ... and a cover from a sheet it rewrites whose new version still shows that photo', k2);
+    const k3 = await coverRedo('cv3', 'cv3-a/img/a1.jpg', a => `<img src="img/${a}-1.jpg">`);
+    ok(k3.p.ok && k3.row.thumbnail === '',
+      'S1c-fix2 (2722): a cover from a sheet it rewrites whose new version no longer shows that photo: emptied', k3);
+    const k4 = await coverRedo('cv4', 'cv4-b/img/b1.jpg', a => `<img src="img/${a}-1.jpg">`, a => ({ thumbnail: `cv4-a/img/${a}-1.jpg` }));
+    ok(k4.p.ok && k4.row.thumbnail === `${k4.uid}/cv4-a/img/${k4.a}-1.jpg`,
+      'S1c-fix2 (2722): a thumbnail in the document always replaces the cover', k4);
+    // S1c-fix3 (Codex 2727, pass 3): a key present with "" empties the cover (back to the first exercise's photo); fails
+    // on the schema of 5998b40, which kept the cover of a sheet it does not rewrite
+    const k5 = await coverRedo('cv5', 'cv5-b/img/b1.jpg', a => `<img src="img/${a}-1.jpg">`, { thumbnail: '' });
+    ok(k5.p.ok && k5.row.thumbnail === '',
+      'S1c-fix3 (Codex 2727 on #163): a Redo that sends session.thumbnail "" empties the cover', k5);
+  });
+  // a Redo of the session alone (its item from another video, read-only) whose session sends `source`
+  const sourceRedo = async (pre, oldSource, source, origin = 'video') => {
+    await clean(); const uid = await fresh(pre);
+    const url = `https://www.tiktok.com/@${pre}/video/1`;
+    await sheetRow(uid, pre + '-x', { title: 'X', source: { url: `https://www.tiktok.com/@${pre}/video/8` } });
+    await sessionRow(uid, pre + '-day', [pre + '-x'], oldSource, origin);
+    const r = await addReq(uid, url, { note: 'Redo: x', slug: 'session/' + pre + '-day' });
+    const c = await claimOne();
+    const p = await worker('worker_publish', [r, c.a, { sheets: [], session: { slug: pre + '-day', theme: 'strength', title: 'Day 2', items: [{ slug: pre + '-x' }], source } }, cost]);
+    return { p, row: await sesRow(uid, pre + '-day') };
+  };
+  await t('S1c-fix2 source', async () => {
+    const src = { url: 'https://www.tiktok.com/@new/video/1', author: '@new' };
+    for (const [pre, old] of [['sa', []], ['sn', 3], ['ss', 'x']]) {
+      const k = await sourceRedo(pre, old, src);
+      ok(k.p.ok && k.row.source && !Array.isArray(k.row.source) && typeof k.row.source === 'object' && k.row.source.url === src.url && k.row.source.author === '@new',
+        `S1c-fix2 (Codex 2721 on #163): an old source ${JSON.stringify(old)} (not an object) is read as {}: the new source is an object, its url readable`, k);
+    }
+    const old = { url: 'https://www.tiktok.com/@us/video/1', platform: 'tiktok', author: '@old', share: 'U'.repeat(22), share_state: 'done', share_kind: 'session' };
+    const u = await sourceRedo('us', old, { author: '@new' }, 'user');
+    ok(u.p.ok && u.row.origin === 'user' && JSON.stringify(Object.entries(u.row.source).sort()) === JSON.stringify(Object.entries({ ...old, author: '@new' }).sort()),
+      'S1c-fix2 (Codex remark 1635 on #163): a user session\'s Redo that sends source.author alone: the author changes; origin, url and share marks stay', u);
+  });
+  await clean();
+  await su.query(`update public.worker_settings set paused = true`);
+  }
+
   // ---- 15. the role's rights -------------------------------------------------------------------------------------
   const direct = (await su.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and exists (select 1 from aclexplode(p.proacl) a where a.grantee = 'reelbook_worker'::regrole and a.privilege_type = 'EXECUTE') order by 1`)).rows.map(r => r.proname);
@@ -1535,7 +1738,7 @@ try {
   ok(svcRead === '42501', 'B18 (1774): service_role reading worker_keys: 42501', svcRead);
   const sd = (await su.query(`select p.proname, p.prosecdef, p.proconfig from pg_proc p where p.pronamespace = 'public'::regnamespace
      and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback', 'glossary_put'))`)).rows;
-  ok(sd.length === 45 && sd.every(f => f.prosecdef && (f.proconfig || []).includes('search_path=""')), 'all 45 new functions (S1b: eight more): security definer, search_path empty', sd.filter(f => !f.prosecdef || !(f.proconfig || []).includes('search_path=""')).map(f => f.proname).concat([sd.length]));
+  ok(sd.length === 48 && sd.every(f => f.prosecdef && (f.proconfig || []).includes('search_path=""')), 'all 48 new functions (S1b: eight more, S1c: three): security definer, search_path empty', sd.filter(f => !f.prosecdef || !(f.proconfig || []).includes('search_path=""')).map(f => f.proname).concat([sd.length]));
   const mem = (await su.query(`select pg_has_role('authenticator', 'reelbook_worker', 'member') a, pg_has_role('reelbook_worker', 'anon', 'member') b,
      (select rolcanlogin from pg_roles where rolname = 'reelbook_worker') l`)).rows[0];
   ok(mem.a && mem.b && !mem.l, 'role: nologin, granted to authenticator, member of anon', mem);

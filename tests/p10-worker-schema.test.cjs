@@ -37,6 +37,7 @@ const INTERNAL = {
   p10_page_hash: 'uuid, text[], text', p10_pair: 'uuid, uuid', p10_slugify: 'text',
   p10_library: '', p10_storage_ok: 'text', p10_video: 'jsonb', p10_source: 'jsonb, jsonb', p10_imgs: 'text',
   p10_redo_others: 'uuid, text, text', p10_to_computer: 'uuid',
+  p10_month_spent: '', p10_day_capped: 'uuid, numeric', p10_waiting: 'uuid',   // S1c
 };
 const APP = {my_processing: '', send_feedback: 'text, text, jsonb'};
 const ALL = {...WORKER, ...INTERNAL, ...APP};
@@ -179,18 +180,25 @@ test('served(): the beta rules, the admitted accounts, the override; nobody else
 test('worker_claim: replay, one claim at a time, the sweep, the caps, round robin, quota with live leases', () => {
   const c = fn('worker_claim');
   assert.ok(c.indexOf('k.attempt = p_attempt') > c.indexOf('pg_advisory_xact_lock'), 'the replay is read under the lock (Codex 1944)');
-  assert.match(c, /if s\.paused then/);
+  assert.match(c, /v_stop := public\.p10_waiting\(null\); if v_stop = 'paused' then/, 'S1c: the stop is my_processing\'s waiting');
   assert.match(c, /k\.manual_retries < 2/, 'Try again: two new rounds at most');
   assert.match(c, /pg_advisory_xact_lock\(hashtext\('reelbook worker'\), hashtext\('claim'\)\)/);
   assert.ok(c.indexOf('p10_sweep()') < c.indexOf('month_cap'));
-  assert.match(c, /if spent >= s\.month_cap_usd then/);
+  assert.match(c, /if v_stop = 'month_cap' then/);
+  const wt = fn('p10_waiting');
+  assert.match(wt, /if not found or s\.paused then return 'paused'/);
+  assert.match(wt, /if spent >= s\.month_cap_usd or s\.month_cap_usd - spent < s\.video_cap_usd then return 'month_cap'/, 'S1c: room for one more video');
+  assert.match(wt, /if uid is not null and public\.p10_day_capped\(uid, s\.account_day_cap_usd\) then return 'day_cap'/);
+  assert.ok(wt.indexOf("'paused'") < wt.indexOf("'month_cap'") && wt.indexOf("'month_cap'") < wt.indexOf("'day_cap'"), 'the widest first');
+  assert.match(c, /and not public\.p10_to_computer\(r\.id\) and public\.p10_can_claim/, 'S1c (Codex 4770 on #160): a link left to the computer is never taken');
   assert.match(c, /order by \(select max\(k2\.claimed_at\) from public\.request_claims k2 where k2\.user_id = r\.user_id\) asc nulls first/);
   assert.match(c, /update public\.requests r set status = 'processing', processed_at = now_ts where r\.id = rid;/);
   const can = fn('p10_can_claim');
   assert.match(can, /public\.served\(uid\)/);
   assert.match(can, /exists \(select 1 from public\.request_claims k where k\.user_id = uid and k\.lease_until > now\(\)\) then return false/,
     'one live lease per account');
-  assert.match(can, />= day_cap/);
+  assert.match(can, /if public\.p10_day_capped\(uid, day_cap\) then return false/);
+  assert.match(fn('p10_day_capped'), />= day_cap/);
 });
 
 test('the sweep gives a link back only when the request still shows the claim', () => {
@@ -216,15 +224,28 @@ test('worker_publish: the account\'s quota lock, insert only but the Redo\'s pag
   assert.match(fn('worker_publish_begin'), /max_storage_mb::bigint \* 1048576/);
 });
 
+test('S1c: a session\'s Redo may publish the session alone, its items written or read-only (Codex pass 3 on #162)', () => {
+  const p = fn('worker_publish');
+  assert.match(p, /jsonb_array_length\(sh\) not between \(case when o\.session is not null and ses->>'slug' is not distinct from o\.session then 0 else 1 end\) and 30/);
+  assert.match(p, /select coalesce\(array_agg\(x->>'slug'\), '\{\}'\) into slugs/, 'no sheet: an empty array, never null');
+  assert.match(p, /not \(\(i->>'slug'\) = any \(slugs \|\| v_ro\)\)/, 'every item written by this publish or read-only');
+  // S1c-fix2 (Codex 2722, pass 2 on #163): a thumbnail sent replaces; left out, the cover is kept unless it is a photo of a
+  // rewritten sheet that its new version (html or card) no longer shows; S1c-fix3 (Codex 2727, pass 3): sent as "" empties it
+  assert.match(p, /thumbnail = case when thumb <> '' then thumb\s+when ses->>'thumbnail' = '' then ''\s+when exists \(select 1 from jsonb_array_elements\(sh\) e\s+where \(e->>'slug'\) = any \(o\.sheets\)/);
+  assert.match(p, /= any \(public\.p10_imgs\(e->>'html'\)[\s\S]{0,200}then ''\s+else s\.thumbnail end/);
+});
+
 test('my_processing and send_feedback: what the app reads and writes', () => {
   const m = fn('my_processing');
   for (const k of ["'served'", "'used'", "'limit'", "'resets_at'"]) assert.ok(m.includes(k), k);
   assert.match(m, /where auth\.uid\(\) is not null/);
+  assert.match(m, /'waiting', public\.p10_waiting\(auth\.uid\(\)\), 'caps', jsonb_build_array\('too_long_handover'\)/, 'S1c');
   const f = fn('send_feedback');
   assert.match(f, /between 1 and 4000/);
   assert.match(f, />= 3/);
   assert.match(f, />= 10/);
   assert.match(f, /pg_advisory_xact_lock/);
+  assert.match(f, /hint = 'Thanks, we have your recent messages\. You can send more later\.'/, 'S1c');
 });
 
 test('Codex pass 2: the account lock in claim and heartbeat, the pair, the version of a Redo page, the final reasons', () => {
@@ -283,7 +304,8 @@ test('Codex pass 3: a deleted Redo page, the session\'s other videos, share mark
   assert.match(fn('p10_claim_payload'), /'read_only'/, '1903: given to the worker');
   assert.match(fn('p10_source'), /e\.key not like 'share%'/, '2422');
   assert.match(p, /source = public\.p10_source\(excluded\.source, s\.source\)/, '2422: the sheet of a Redo');
-  assert.match(p, /source = public\.p10_source\(ses->'source', s\.source\)/, '2422: the session of a Redo');
+  assert.match(p, /source = case when jsonb_typeof\(s\.source\) = 'object' then s\.source else '\{\}'::jsonb end\s+\|\| public\.p10_source\(ses->'source', s\.source\)/,
+    '2422, 2717 and 2721 (#163): the session of a Redo keeps its source keys, an old source not an object read as {}');
   const t = fn('p10_taken');
   for (const r of [/from public\.user_themes t where t\.user_id = uid and t\.id = x/, /public\.p10_library\(\)/,
                    /from public\.practice_log p where p\.user_id = uid and p\.slug = x/, /i->>'slug' = x/]) assert.match(t, r, '2385, 2192');
@@ -293,5 +315,6 @@ test('Codex pass 3: a deleted Redo page, the session\'s other videos, share mark
   assert.match(section, /const VALID_OBJECT_KEY = \/\^\[A-Za-z0-9_\/!\.\*'\(\) &\$=@;:\+,\?-\]\*\$\//, '1865: the rule quoted');
   assert.match(b, /'error', 'bad_slug'/, '1865');
   assert.equal([...fn('worker_claim').matchAll(/and not public\.p10_to_computer\(k\.request_id\) and public\.served\(k\.user_id\);/g)].length, 2, '2087');
-  assert.match(fn('p10_to_computer'), /l\.outcome = 'failed' and l\.reason = 'needs_computer'/, '2087');
+  assert.match(fn('p10_to_computer'), /l\.outcome = 'too_long' or \(l\.outcome = 'failed' and l\.reason in \('needs_computer', 'too_long'\)\)/, '2087, S1c, 2260 on #163: too_long by itself');
+  assert.match(fn('p10_to_computer'), /r\.status = 'queued' and r\.reason in \('needs_computer', 'too_long'\) from public\.requests r/, 'S1c, Codex 4770 on #160');
 });
