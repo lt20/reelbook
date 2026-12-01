@@ -166,9 +166,9 @@ test('functions: security definer with an empty search_path; internals closed; b
   assert.equal((flat.match(/errcode = 'P0001'/g) || []).length, 12);
 });
 
-test('the privacy draft has the waiting-list paragraph, inside the draft note', () => {
+test('the privacy note has the waiting-list paragraph, and no draft banner (final text, 1 Dec 2026)', () => {
   const privacy = fs.readFileSync(path.join(__dirname, '../docs/privacy.md'), 'utf8');
-  assert.match(privacy, /^> \*\*Draft — not in force/);
+  assert.doesNotMatch(privacy, /Draft — not in force|TO CONFIRM|TO FILL/);
   const i = privacy.indexOf('## Waiting list');
   assert.ok(i > -1);
   assert.match(privacy.slice(i, privacy.indexOf('\n## ', i + 3)), /first name and (your )?email[\s\S]*deleted[\s\S]*sign up[\s\S]*(ask|request)/i);
