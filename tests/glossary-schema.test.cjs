@@ -185,7 +185,9 @@ test('glossary_passes: in the block of the glossary, after the words; no foreign
 // ---- P10 S1b: the glossary write in one piece (glossary_put, worker_glossary_put). The SQL itself runs in the bench
 // tests/sql/p10-worker/run.mjs (section 19); here, what must stay true of the text.
 const S1B_HEAD = '-- P10 slice 2 — the glossary write in one piece';
-const s1bRaw = sql.slice(sql.indexOf(S1B_HEAD));
+const S1D_HEAD = '-- P10 slice 2 — the glossary pass of the server, read and cost';
+// the section ends where the next one starts (P10 S1d, the worker's read and cost: tests below)
+const s1bRaw = sql.slice(sql.indexOf(S1B_HEAD), sql.indexOf(S1D_HEAD) > sql.indexOf(S1B_HEAD) ? sql.indexOf(S1D_HEAD) : undefined);
 const s1b = s1bRaw.split('\n').map(l => l.replace(/--.*$/, '')).join('\n').replace(/\s+/g, ' ');
 const s1bFn = name => {
   const i = s1b.indexOf(`create or replace function public.${name}(`);
@@ -194,7 +196,7 @@ const s1bFn = name => {
 };
 const S1B_INTERNAL = {p10_gl_squash: 'text', p10_gl_items: 'jsonb, jsonb', p10_gl_write: 'uuid, text, jsonb, jsonb'};   // p10_gl_clean: with the key, before the table
 
-test('S1b: the last section of the file, after P10 slice 2, says what happens to current accounts and to rb.py', () => {
+test('S1b: a section after P10 slice 2, says what happens to current accounts and to rb.py', () => {
   assert.ok(sql.indexOf(S1B_HEAD) > sql.indexOf('-- P10 slice 2 — the server\'s access'));
   assert.equal(sql.split(S1B_HEAD).length, 2);
   const head = s1bRaw.slice(0, s1bRaw.indexOf('create or replace'));
@@ -310,4 +312,100 @@ test('S1b (Codex pass 2 on #161, attention 2926; pass 3, 2938): the normalizatio
   const clean = flat.slice(at('create or replace function public.p10_gl_clean('), start);
   assert.ok(clean.includes(`'^${W}+|${W}+$'`));
   assert.equal([...flat.matchAll(/create or replace function public\.p10_gl_clean\(/g)].length, 1);
+});
+
+// ---- P10 S1d: the worker reads a notebook's glossary and records a pass that wrote nothing (worker_glossary_get,
+// worker_glossary_cost). The SQL itself runs in the bench tests/sql/p10-worker/run.mjs (section 21).
+const s1dRaw = sql.slice(sql.indexOf(S1D_HEAD));
+const s1d = s1dRaw.split('\n').map(l => l.replace(/--.*$/, '')).join('\n').replace(/\s+/g, ' ');
+const s1dFn = name => {
+  const i = s1d.indexOf(`create or replace function public.${name}(`);
+  assert.ok(i > -1, name);
+  return s1d.slice(i, s1d.indexOf('$$;', s1d.indexOf('$$', i) + 2) + 3);
+};
+const S1D = {worker_glossary_get: 'uuid, uuid, text', worker_glossary_cost: 'uuid, uuid, text, jsonb'};
+
+test('S1d: the last section of the file, after S1b, says what happens to current accounts', () => {
+  assert.ok(sql.indexOf(S1D_HEAD) > sql.indexOf(S1B_HEAD));
+  assert.equal(sql.split(S1D_HEAD).length, 2);
+  const head = s1dRaw.slice(0, s1dRaw.indexOf('create or replace'));
+  assert.match(head, /re-run this whole file/);
+  assert.match(head, /Current accounts: nothing changes/);
+});
+
+test('S1d: additive and idempotent: two functions made or replaced, no table, no drop, no delete, no glossary write', () => {
+  assert.doesNotMatch(s1d, /\b(create|alter|drop) table\b/i);
+  assert.doesNotMatch(s1d, /\bdrop\s+(function|index|policy|trigger|role|schema)\b/i);
+  assert.doesNotMatch(s1d, /\b(delete from|truncate|insert into)\b/i);
+  assert.doesNotMatch(s1d, /\b(update|into) public\.(glossary_words|glossary_passes|sheets)\b/);
+  const made = [...s1d.matchAll(/create (or replace )?function public\.(\w+)\(/g)];
+  assert.ok(made.every(m => m[1]), 'create or replace');
+  assert.deepEqual(made.map(m => m[2]).sort(), Object.keys(S1D).sort());
+});
+
+test('S1d: security definer, empty search_path; grants to reelbook_worker only, revoked from public, anon, authenticated and service_role', () => {
+  for (const [name, args] of Object.entries(S1D)) {
+    assert.match(s1dFn(name), /security definer set search_path = ''/, name);
+    assert.ok(s1d.includes(`revoke execute on function public.${name}(${args}) from public, anon, authenticated, service_role;`), name);
+  }
+  const grants = [...s1d.matchAll(/grant execute on function public\.(\w+)\(([^)]*)\) to ([\w, ]+?)['; ]/g)].map(m => `${m[1]}(${m[2]}) ${m[3]}`);
+  assert.deepEqual(grants.sort(), Object.entries(S1D).map(([n, a]) => `${n}(${a}) reelbook_worker`).sort());
+  assert.doesNotMatch(s1d, /grant [^;]* to [^;]*\b(anon|authenticated|service_role|public)\b/);
+  assert.match(s1d, /if exists \(select 1 from pg_roles where rolname = 'reelbook_worker'\) then execute 'grant execute on function public\.worker_glossary_get/);
+});
+
+test('S1d: both functions: the key first, the pair, the publish within 30 minutes, the request still done', () => {
+  for (const name of Object.keys(S1D)) {
+    const f = s1dFn(name);
+    assert.match(f.slice(f.indexOf(' begin ') + 7), /^perform public\.p10_worker_kid\(\);/, name);
+    assert.match(f, /if not public\.p10_pair\(p_request, p_attempt\) then return jsonb_build_object\('ok', false, 'error', 'bad_attempt'\)/, name);
+    // the cost keeps a publish before S1b in lease_lost; the read answers bad_theme for it (Codex 3618 on #166)
+    if (name === 'worker_glossary_cost') assert.match(f, /l\.outcome is distinct from 'published' or l\.wrote_sheets is null or c\.attempt is distinct from p_attempt/, name);
+    else assert.match(f, /l\.outcome is distinct from 'published' or c\.attempt is distinct from p_attempt/, name);
+    assert.match(f, /r\.status is distinct from 'done'/, name);
+    assert.match(f, /l\.at < clock_timestamp\(\) - interval '30 minutes'/, name);
+    assert.match(f, /r\.status = 'processing' and r\.processed_at is not distinct from c\.claimed_at then return jsonb_build_object\('ok', false, 'error', 'not_published'\)/, name);
+    assert.match(f, /from public\.processing_ledger y where y\.attempt = p_attempt and y\.glossary_of is null;/, name);
+  }
+});
+
+test('S1d worker_glossary_get: a notebook the publish named, that account\'s only, rb.py\'s shape and order, bounded, read only', () => {
+  const f = s1dFn('worker_glossary_get');
+  assert.match(f, /language plpgsql stable/);
+  assert.doesNotMatch(f, /for (share|update)|pg_advisory|p10_ledger/);
+  assert.match(f, /if l\.wrote_sheets is null or l\.wrote_themes is null or p_theme is null or not \(p_theme = any \(l\.wrote_themes\)\) then return jsonb_build_object\('ok', false, 'error', 'bad_theme'\)/);
+  assert.ok(f.indexOf("'lease_lost'") < f.indexOf("'bad_theme'"), 'the window first, then the notebook (a publish before S1b: bad_theme)');
+  assert.ok(f.indexOf("'bad_theme'") < f.indexOf('from public.glossary_words'), 'the notebook checked before any read');
+  for (const m of f.matchAll(/from public\.glossary_words g where [^;]*/g))
+    assert.match(m[0], /where g\.user_id = c\.user_id and g\.theme = p_theme/, m[0]);
+  // rb.py's GLOSSARY_SHORT and the order of _glossary_get / _glossary_dump_pending
+  assert.match(f, /jsonb_build_object\('term', g\.term, 'sense', g\.sense, 'forms', g\.forms, 'definition', g\.definition\)/);
+  assert.match(f, /order by case when jsonb_typeof\(g\.sheets\) = 'array' then jsonb_array_length\(g\.sheets\) else 0 end desc, public\.p10_gl_key\(g\.term\) collate pg_catalog\."C", public\.p10_gl_key\(g\.sense\) collate pg_catalog\."C", g\.id\)/);
+  assert.match(f, /if v_n > 2000 then return jsonb_build_object\('ok', false, 'error', 'too_large'/);
+  assert.match(f, /if v_bytes > 200000 then return jsonb_build_object\('ok', false, 'error', 'too_large'/);
+  // (Codex 3631 on #166) the size bounded before the list is built: lengths of the stored fields, forms rendered entry by entry
+  assert.match(f, /sum\(octet_length\(g\.term\)::bigint \+ coalesce\(octet_length\(g\.sense\), 0\) \+ octet_length\(g\.definition\) \+ coalesce\(octet_length\(g\.forms::text\), 0\)\)/);
+  assert.match(f, /if v_low > 200000 then return jsonb_build_object\('ok', false, 'error', 'too_large', 'entries', v_n, 'bytes', v_low\)/);
+  assert.ok(f.indexOf('v_low > 200000') < f.indexOf('jsonb_agg('), 'the measure before the list');
+  const rb = fs.readFileSync(path.join(__dirname, '../tools/rb.py'), 'utf8');
+  assert.match(rb, /GLOSSARY_SHORT = \("term", "sense", "forms", "definition"\)/, 'the shape of rb.py this function copies');
+  assert.match(rb, /have\.sort\(key=lambda r: \(-len\(r\.get\("sheets"\) or \[\]\), _glossary_key\(r\)\)\)/, 'the order of rb.py this function copies');
+});
+
+test('S1d worker_glossary_cost: dollars required, the notebook checked, the key and lock of worker_glossary_put, one cost per key, never counted', () => {
+  const f = s1dFn('worker_glossary_cost');
+  const put = s1bFn('worker_glossary_put');
+  assert.match(f, /if not coalesce\(v_cost->>'usd' ~ '\^\[0-9\]\+\(\\\.\[0-9\]\+\)\?\$', false\) then return jsonb_build_object\('ok', false, 'error', 'bad_cost'\)/);
+  assert.match(f, /'\{"kind": "glossary"\}'::jsonb/);
+  assert.match(f, /if l\.wrote_themes is not null and \(p_theme is null or not \(p_theme = any \(l\.wrote_themes\)\)\) then return jsonb_build_object\('ok', false, 'error', 'bad_theme'\)/);
+  const key = "g := md5('reelbook glossary ' || p_attempt::text || '/' || case when l.wrote_themes is not null then p_theme else '' end)::uuid;";
+  const lock = "perform pg_advisory_xact_lock(hashtext('reelbook glossary attempt'), hashtext(g::text));";
+  for (const x of [key, lock]) { assert.ok(f.includes(x), x); assert.ok(put.includes(x), 'the same in worker_glossary_put: ' + x); }
+  assert.ok(f.indexOf("'bad_theme'") < f.indexOf('g := md5(') && f.indexOf("'bad_cost'") < f.indexOf('g := md5('), 'a refused call keeps no cost');
+  assert.match(f, /if x\.kind is distinct from 'glossary' or x\.glossary_of is distinct from p_attempt or x\.request_id is distinct from p_request then return jsonb_build_object\('ok', false, 'error', 'bad_attempt'\); end if; perform public\.p10_ledger\(g, null, p_request, 'lost', null, false, v_cost, null\); return jsonb_build_object\('ok', true, 'kept', not x\.cost_reported, 'replay', true/);
+  assert.match(f, /v_ans := jsonb_build_object\('ok', false, 'error', 'closed', 'reason', v_reason\)/, 'what a later put of the key replays');
+  assert.match(f, /perform public\.p10_ledger\(g, c\.user_id, p_request, v_out, [^;]*, false, v_cost, null\);/, 'never counted');
+  assert.match(f, /set answer = v_ans, glossary_of = p_attempt where y\.attempt = g;/);
+  // a put after the cost replays the row and takes no second cost (p10_ledger: a cost already reported is never replaced)
+  assert.match(put, /perform public\.p10_ledger\(g, null, p_request, 'lost', null, false, v_cost, null\); return public\.p10_answer\(g\);/);
 });

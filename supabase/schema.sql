@@ -3563,3 +3563,154 @@ begin
     execute 'grant execute on function public.worker_glossary_put(uuid, uuid, text, jsonb, jsonb) to reelbook_worker';
   end if;
 end $$;
+
+-- ---------------------------------------------------------------------------
+-- P10 slice 2 — the glossary pass of the server, read and cost (lot S1d; decision 28, the gaps of lot S3 on #164).
+-- Two functions of the hosted worker (reelbook_worker only), with the guards of worker_glossary_put: the key (kid), the
+-- request and its video attempt (p10_pair), that attempt's publish less than 30 minutes ago with the request still done,
+-- still the account's and still that attempt's claim (else lease_lost; not_published while its lease runs and nothing
+-- is published), and a notebook that publish wrote in (processing_ledger.wrote_themes; else bad_theme, nothing kept:
+-- worker_glossary_put answers bad_doc for the same case).
+--   worker_glossary_get(request, attempt, notebook)  the notebook's glossary now, as `rb.py glossary sheets --pending`
+--     gives it to the pass in "glossary" (skill/reelbook/glossary.md): its entries as {term, sense, forms, definition}
+--     (rb.py's GLOSSARY_SHORT, as stored), by how many sheets use them, then term, then sense (rb.py's _glossary_key:
+--     trimmed, lower case of p10_gl_key, compared as Python compares strings: code points, collation "C"). Only that
+--     notebook of that account, nothing else: {ok: true, notebook, glossary, entries, bytes}. A notebook the publish did
+--     not name is refused even when the publish's notebooks are not known: a publish before S1b (wrote_sheets and
+--     wrote_themes null), done and within the window, answers bad_theme for every notebook (lease_lost past the window).
+--     Bounded: more than 2 000 entries or 200 000 bytes of JSON answers {ok: false, error: 'too_large', entries, bytes}
+--     and no entry (the pass would run on part of the glossary and create again the words it was not shown: the worker
+--     leaves the notebook to the computer, whose pass reads the whole glossary). The bytes are measured before the list
+--     is built (a lower bound, entry by entry: then bytes is that bound); only under it is the list built and measured.
+--     Reads only: no lock, no row kept.
+--   worker_glossary_cost(request, attempt, notebook, cost)  the cost of a pass of that notebook that wrote nothing (its
+--     answer refused by the worker's own checks, cut by its token limit, or a file the database refused that the worker
+--     does not send again): kept in the ledger once per (attempt, notebook), on the row worker_glossary_put would have
+--     taken (same key, same lock, kind glossary, glossary_of the attempt, outcome failed, never counted as a video, in
+--     the month's spend). cost: {usd (required, else bad_cost and nothing kept), calls?, seconds?, prompt?, reason?
+--     ([a-z_], 32 at most; else not_sent)}. Answer {ok: true, kept, outcome}; the same call again: {ok: true, kept:
+--     false, replay: true, outcome}. Past the window (lease_lost) the cost is kept all the same (outcome lost), as
+--     worker_glossary_put keeps a late pass's: every dollar a pass spent is in the ledger once.
+-- One answer per (attempt, notebook): the first function to take the key closes it. A worker_glossary_put that comes
+-- after a cost for the same key writes nothing and replays {ok: false, error: 'closed', reason}; its own cost is not
+-- taken (the row's cost is reported: p10_ledger takes a late cost only once). A cost that comes after a put replays that
+-- put's row; it adds its cost only when that put sent none (p10_ledger's late cost, once). So a key never counts two
+-- costs, and a pass whose cost is kept is never written afterwards (the model is asked once per notebook: lot S3).
+-- Added after P10 slice 2: re-run this whole file to create them (idempotent, additive: nothing else changes).
+-- Current accounts: nothing changes; the worker of lot S3 calls them once they exist.
+-- ---------------------------------------------------------------------------
+
+-- The glossary of a notebook a publish of the hosted worker wrote in, for its glossary pass (see the head of this section).
+create or replace function public.worker_glossary_get(p_request uuid, p_attempt uuid, p_theme text) returns jsonb
+language plpgsql stable security definer set search_path = '' as $$
+declare r public.requests; c public.request_claims; l public.processing_ledger; v_n int; v jsonb; v_bytes int; v_low bigint;
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null or p_request is null then raise exception using errcode = '22023', message = 'worker: request and attempt required'; end if;
+  -- a video attempt of this request: a glossary row of the ledger is not one (p10_pair)
+  if not public.p10_pair(p_request, p_attempt) then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  select * into r from public.requests q where q.id = p_request;
+  select * into c from public.request_claims k where k.request_id = p_request;
+  if c.request_id is null then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  select * into l from public.processing_ledger y where y.attempt = p_attempt and y.glossary_of is null;
+  -- the lease is live, the request still this claim's and nothing published yet (as worker_glossary_put)
+  if l.attempt is null and c.attempt = p_attempt and c.lease_until > clock_timestamp() and r.id is not null
+     and r.user_id = c.user_id and r.status = 'processing' and r.processed_at is not distinct from c.claimed_at then
+    return jsonb_build_object('ok', false, 'error', 'not_published');
+  end if;
+  if l.outcome is distinct from 'published' or c.attempt is distinct from p_attempt or r.id is null
+     or r.user_id is distinct from c.user_id or l.user_id is distinct from c.user_id or r.status is distinct from 'done'
+     or l.at < clock_timestamp() - interval '30 minutes' then
+    return jsonb_build_object('ok', false, 'error', 'lease_lost');
+  end if;
+  -- only a notebook this publish wrote in, named by it: never another notebook of the account. A publish before S1b
+  -- (wrote_sheets and wrote_themes null) named none: bad_theme, the answer lot S3 codes against (Codex 3618 on #166)
+  if l.wrote_sheets is null or l.wrote_themes is null or p_theme is null or not (p_theme = any (l.wrote_themes)) then
+    return jsonb_build_object('ok', false, 'error', 'bad_theme');
+  end if;
+  select count(*)::int into v_n from public.glossary_words g where g.user_id = c.user_id and g.theme = p_theme;
+  if v_n > 2000 then
+    return jsonb_build_object('ok', false, 'error', 'too_large', 'entries', v_n, 'bytes', null);
+  end if;
+  -- the size measured before the list is built (Codex 3631 on #166): the bytes of term, sense and definition as stored
+  -- (their length, without reading them) and of forms as rendered, entry by entry: a lower bound of the list's JSON
+  -- (keys, quotes and escapes only add). Above the bound: too_large, the list never built (1 500 definitions of 1 MiB
+  -- would make a value past jsonb's limit, an error instead of this answer)
+  select coalesce(sum(octet_length(g.term)::bigint + coalesce(octet_length(g.sense), 0) + octet_length(g.definition)
+                      + coalesce(octet_length(g.forms::text), 0)), 0)
+    into v_low from public.glossary_words g where g.user_id = c.user_id and g.theme = p_theme;
+  if v_low > 200000 then
+    return jsonb_build_object('ok', false, 'error', 'too_large', 'entries', v_n, 'bytes', v_low);
+  end if;
+  select coalesce(jsonb_agg(jsonb_build_object('term', g.term, 'sense', g.sense, 'forms', g.forms, 'definition', g.definition)
+           order by case when jsonb_typeof(g.sheets) = 'array' then jsonb_array_length(g.sheets) else 0 end desc,
+                    public.p10_gl_key(g.term) collate pg_catalog."C", public.p10_gl_key(g.sense) collate pg_catalog."C", g.id), '[]')
+    into v from public.glossary_words g where g.user_id = c.user_id and g.theme = p_theme;
+  v_bytes := octet_length(v::text);
+  if v_bytes > 200000 then
+    return jsonb_build_object('ok', false, 'error', 'too_large', 'entries', v_n, 'bytes', v_bytes);
+  end if;
+  return jsonb_build_object('ok', true, 'notebook', p_theme, 'glossary', v, 'entries', v_n, 'bytes', v_bytes);
+end $$;
+
+-- The cost of a glossary pass that wrote nothing, kept once per (attempt, notebook) (see the head of this section).
+create or replace function public.worker_glossary_cost(p_request uuid, p_attempt uuid, p_theme text, p_cost jsonb)
+  returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare r public.requests; c public.request_claims; l public.processing_ledger; x public.processing_ledger; g uuid;
+  v_cost jsonb := (case when jsonb_typeof(p_cost) = 'object' then p_cost else '{}'::jsonb end) || '{"kind": "glossary"}'::jsonb;
+  v_reason text; v_out text; v_ans jsonb;
+begin
+  perform public.p10_worker_kid();
+  if p_attempt is null or p_request is null then raise exception using errcode = '22023', message = 'worker: request and attempt required'; end if;
+  if not public.p10_pair(p_request, p_attempt) then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  -- a cost is a number of dollars: without one nothing is kept, and the key stays free
+  if not coalesce(v_cost->>'usd' ~ '^[0-9]+(\.[0-9]+)?$', false) then return jsonb_build_object('ok', false, 'error', 'bad_cost'); end if;
+  v_reason := case when v_cost->>'reason' ~ '^[a-z_]{1,32}$' then v_cost->>'reason' else 'not_sent' end;
+  select * into r from public.requests q where q.id = p_request for share;
+  select * into c from public.request_claims k where k.request_id = p_request for share;
+  if c.request_id is null then return jsonb_build_object('ok', false, 'error', 'bad_attempt'); end if;
+  select * into l from public.processing_ledger y where y.attempt = p_attempt and y.glossary_of is null;
+  -- a notebook its publish did not write in: refused, no cost kept (as worker_glossary_put)
+  if l.wrote_themes is not null and (p_theme is null or not (p_theme = any (l.wrote_themes))) then
+    return jsonb_build_object('ok', false, 'error', 'bad_theme');
+  end if;
+  -- the key and the lock of worker_glossary_put: a put and a cost of one (attempt, notebook) never run at once
+  g := md5('reelbook glossary ' || p_attempt::text || '/' || case when l.wrote_themes is not null then p_theme else '' end)::uuid;
+  perform pg_advisory_xact_lock(hashtext('reelbook glossary attempt'), hashtext(g::text));
+  select * into x from public.processing_ledger y where y.attempt = g;
+  if x.attempt is not null then
+    -- only this pass's own row (as worker_glossary_put): a glossary row of this attempt and request
+    if x.kind is distinct from 'glossary' or x.glossary_of is distinct from p_attempt or x.request_id is distinct from p_request then
+      return jsonb_build_object('ok', false, 'error', 'bad_attempt');
+    end if;
+    -- the key is taken: a cost only where none was reported (p10_ledger's late cost, once), never a second one
+    perform public.p10_ledger(g, null, p_request, 'lost', null, false, v_cost, null);
+    return jsonb_build_object('ok', true, 'kept', not x.cost_reported, 'replay', true, 'outcome', x.outcome);
+  end if;
+  if l.attempt is null and c.attempt = p_attempt and c.lease_until > clock_timestamp() and r.id is not null
+     and r.user_id = c.user_id and r.status = 'processing' and r.processed_at is not distinct from c.claimed_at then
+    return jsonb_build_object('ok', false, 'error', 'not_published');
+  end if;
+  if l.outcome is distinct from 'published' or l.wrote_sheets is null or c.attempt is distinct from p_attempt or r.id is null
+     or r.user_id is distinct from c.user_id or l.user_id is distinct from c.user_id or r.status is distinct from 'done'
+     or l.at < clock_timestamp() - interval '30 minutes' then
+    v_out := 'lost'; v_ans := jsonb_build_object('ok', false, 'error', 'lease_lost');
+  else
+    v_out := 'failed'; v_ans := jsonb_build_object('ok', false, 'error', 'closed', 'reason', v_reason);
+  end if;
+  perform public.p10_ledger(g, c.user_id, p_request, v_out, case when v_out = 'lost' then 'lease_lost' else v_reason end, false, v_cost, null);
+  update public.processing_ledger y set answer = v_ans, glossary_of = p_attempt where y.attempt = g;
+  return jsonb_build_object('ok', true, 'kept', true, 'outcome', v_out);
+end $$;
+
+-- The worker's: its role only, when the role exists (made in the section « the server's access »).
+revoke execute on function public.worker_glossary_get(uuid, uuid, text) from public, anon, authenticated, service_role;
+revoke execute on function public.worker_glossary_cost(uuid, uuid, text, jsonb) from public, anon, authenticated, service_role;
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'reelbook_worker') then
+    execute 'grant execute on function public.worker_glossary_get(uuid, uuid, text) to reelbook_worker';
+    execute 'grant execute on function public.worker_glossary_cost(uuid, uuid, text, jsonb) to reelbook_worker';
+  end if;
+end $$;

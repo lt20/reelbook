@@ -1705,11 +1705,208 @@ try {
   await su.query(`update public.worker_settings set paused = true`);
   }
 
+  // ---- 21. S1d: the worker reads a notebook's glossary and records a pass that wrote nothing -------------------------
+  // Each check fails on the schema of fa4de72 (before S1d: neither function exists).
+  {   // a block: its names are its own
+  await clean();
+  await su.query(`update public.worker_settings set paused = false`);
+  const G = await fresh('gd'), H = await fresh('gh');
+  await su.query(`insert into public.user_themes (user_id, id, title) values ($1, 'kite', 'Kite')`, [G]);
+  const wget = (req, att, theme, claims = W) => worker('worker_glossary_get', [req, att, theme], claims);
+  const wcost = (req, att, theme, c, claims = W) => worker('worker_glossary_cost', [req, att, theme, JSON.stringify(c)], claims);
+  const wput = (req, att, theme, d, c = {}) => worker('worker_glossary_put', [req, att, theme, JSON.stringify(d), JSON.stringify(c)]);
+  const at = async (uid, slug) => (await su.query(`select to_jsonb(updated_at) #>> '{}' t from public.sheets where user_id = $1 and slug = $2`, [uid, slug])).rows[0]?.t;
+  const term = (t, slug, quote) => ({ term: t, sense: null, forms: [t], definition: 'A word of ' + t + '.', confidence: 'sure', sheets: [{ slug, quote, where: 'text' }] });
+  const gw = (uid, theme, t, sense, n, extra = {}) => su.query(`insert into public.glossary_words (user_id, theme, term, sense, forms, definition, confidence, sheets)
+      values ($1, $2, $3, $4, $5, $6, 'sure', $7)`, [uid, theme, t, sense, JSON.stringify(extra.forms ?? [t.toLowerCase()]), extra.definition ?? 'About ' + t + '.',
+      JSON.stringify(Array.from({ length: n }, (_, i) => ({ slug: 'x' + i, quote: t, where: 'text' })))]);
+  const glRows = async a => (await su.query(`select kind, outcome, reason, counted, usd::float u, cost_reported, glossary_of, answer from public.processing_ledger
+                                              where glossary_of = $1 or (kind = 'glossary' and request_id in (select request_id from public.processing_ledger where attempt = $1))`, [a])).rows;
+  const publish = async (uid, sheets) => {   // one video of uid published by the worker on these sheets ([{theme, html}])
+    const req = await addReq(uid, 'https://www.tiktok.com/@d/video/' + uuid().slice(0, 8));
+    const a = uuid(); const c = await worker('worker_claim', [a, 300, []]);
+    const s = sheets.map((x, i) => ({ slug: 'd' + i + '-' + a.slice(0, 8), theme: x.theme, group: 'G', title: 'T', html: x.html }));
+    await worker('worker_publish_begin', [req, a, s.map(x => x.slug), 1000]);
+    const p = await worker('worker_publish', [req, a, { sheets: s }, cost]);
+    return { req, a, c, p, slugs: s.map(x => x.slug) };
+  };
+
+  // the glossary: G's notebook strength (its order), its notebook kite, and another account's strength
+  for (const [t, sense, n] of [['gamma', null, 0], ['Éclair', null, 1], ['beta', 'b', 1], ['  Beta ', null, 1], ['alpha', null, 1], ['Zeta', null, 2]]) await gw(G, 'strength', t, sense, n);
+  await gw(G, 'kite', 'border', null, 3); await gw(H, 'strength', 'secret', null, 5);
+  const v1 = await publish(G, [{ theme: 'strength', html: '<p>Un squat lent.</p>' }]);
+  ok(v1.c.request?.id === v1.req && v1.p.ok, 'S1d: the worker published a sheet of gd in strength', v1.p);
+  const g1 = await wget(v1.req, v1.a, 'strength');
+  ok(g1.ok === true && g1.notebook === 'strength' && g1.entries === 6 && JSON.stringify(Object.keys(g1).sort()) === JSON.stringify(['bytes', 'entries', 'glossary', 'notebook', 'ok']),
+    'S1d worker_glossary_get: the notebook, its entries, nothing else', g1);
+  // rb.py's order (_glossary_get, _glossary_dump_pending): by sheets, then (term, sense) trimmed and in lower case, compared as
+  // Python compares strings (« é » after « z » under "C"); a missing sense sorts first ('')
+  ok(JSON.stringify(g1.glossary.map(e => [e.term, e.sense])) === JSON.stringify([['Zeta', null], ['alpha', null], ['  Beta ', null], ['beta', 'b'], ['Éclair', null], ['gamma', null]]),
+    'S1d get: rb.py\'s order (sheets, then term and sense as _glossary_key, code points)', g1.glossary.map(e => [e.term, e.sense]));
+  ok(g1.glossary.every(e => JSON.stringify(Object.keys(e).sort()) === JSON.stringify(['definition', 'forms', 'sense', 'term']))
+     && g1.glossary[0].definition === 'About Zeta.' && JSON.stringify(g1.glossary[0].forms) === '["zeta"]' && g1.glossary[0].sense === null && g1.glossary[2].term === '  Beta ',
+    'S1d get: each entry as GLOSSARY_SHORT gives it (term, sense, forms, definition, as stored; sense null kept), no sheets, no id', g1.glossary[0]);
+  ok(!JSON.stringify(g1).includes('secret') && !JSON.stringify(g1).includes('border') && g1.bytes > 0,
+    'S1d get: nothing of the account\'s other notebook, nothing of another account', g1);
+  ok((await wget(v1.req, v1.a, 'kite')).error === 'bad_theme', 'S1d get: a notebook of the account the publish did not write in: bad_theme');
+  ok((await wget(v1.req, v1.a, null)).error === 'bad_theme', 'S1d get: no notebook named: bad_theme');
+  ok((await wget(v1.req, v1.a, 'nope')).error === 'bad_theme', 'S1d get: a notebook that does not exist: bad_theme');
+  // an empty glossary: an empty list
+  const v0 = await publish(H, [{ theme: 'strength', html: '<p>x</p>' }]);
+  await su.query(`delete from public.glossary_words where user_id = $1`, [H]);
+  const g0 = await wget(v0.req, v0.a, 'strength');
+  ok(g0.ok && JSON.stringify(g0.glossary) === '[]' && g0.entries === 0, 'S1d get: an empty glossary: []', g0);
+  // two notebooks written by one publish: each one readable, each one alone
+  const v2 = await publish(G, [{ theme: 'strength', html: '<p>a</p>' }, { theme: 'kite', html: '<p>b</p>' }]);
+  const g2k = await wget(v2.req, v2.a, 'kite');
+  ok(v2.p.ok && g2k.ok && JSON.stringify(g2k.glossary.map(e => e.term)) === '["border"]', 'S1d get: a publish in two notebooks: kite\'s glossary alone', g2k);
+
+  // the guards: before the publish, past the window, the request moved, a wrong attempt, the key, the roles
+  const reqE = await addReq(G, 'https://www.tiktok.com/@d/video/early');
+  const aE = uuid(); await worker('worker_claim', [aE, 300, []]);
+  ok((await wget(reqE, aE, 'strength')).error === 'not_published', 'S1d get before the publish: not_published');
+  const cE = await wcost(reqE, aE, 'strength', { usd: 0.1 });
+  ok(cE.error === 'not_published' && (await glRows(aE)).length === 0, 'S1d cost before the publish: not_published, nothing kept', cE);
+  await su.query(`update public.request_claims set lease_until = null where attempt = $1`, [aE]);
+  await su.query(`update public.requests set status = 'done' where id = $1`, [reqE]);
+  const v3 = await publish(G, [{ theme: 'strength', html: '<p>c</p>' }]);
+  await su.query(`update public.processing_ledger set at = now() - interval '31 minutes' where attempt = $1`, [v3.a]);
+  ok((await wget(v3.req, v3.a, 'strength')).error === 'lease_lost', 'S1d get: 30 minutes after the publish: lease_lost');
+  const v4 = await publish(G, [{ theme: 'strength', html: '<p>d</p>' }]);
+  await su.query(`update public.requests set status = 'queued' where id = $1`, [v4.req]);
+  ok((await wget(v4.req, v4.a, 'strength')).error === 'lease_lost', 'S1d get: a request no longer done: lease_lost');
+  await su.query(`update public.requests set status = 'done' where id = $1`, [v4.req]);
+  ok((await wget(v1.req, uuid(), 'strength')).error === 'bad_attempt', 'S1d get: an attempt that is not the request\'s: bad_attempt');
+  ok((await wget(v2.req, v1.a, 'strength')).error === 'bad_attempt', 'S1d get: another request\'s attempt: bad_attempt');
+  ok(/^42501 worker: unknown or revoked key/.test(await err(() => wget(v1.req, v1.a, 'strength', { role: 'reelbook_worker', kid: 'nope-nope-1' }))), 'S1d get with an unknown kid: 42501');
+  ok(/^42501 worker: unknown or revoked key/.test(await err(() => wcost(v1.req, v1.a, 'strength', { usd: 1 }, { role: 'reelbook_worker', kid: 'nope-nope-1' }))), 'S1d cost with an unknown kid: 42501');
+  ok(/^22023/.test(await err(() => wget(null, v1.a, 'strength'))) && /^22023/.test(await err(() => wcost(v1.req, null, 'strength', { usd: 1 }))), 'S1d: request and attempt required (22023)');
+  for (const [role, claims] of [['authenticated', { sub: G, role: 'authenticated' }], ['anon', {}], ['service_role', { role: 'service_role' }]]) {
+    ok(/^42501 permission denied/.test(await err(() => as(w, claims, role, 'select public.worker_glossary_get($1, $2, $3)', [v1.req, v1.a, 'strength']))), `S1d ${role} cannot call worker_glossary_get`);
+    ok(/^42501 permission denied/.test(await err(() => as(w, claims, role, 'select public.worker_glossary_cost($1, $2, $3, $4)', [v1.req, v1.a, 'strength', '{"usd": 1}']))), `S1d ${role} cannot call worker_glossary_cost`);
+  }
+
+  // the bound: 2 000 entries, 200 000 bytes; above, too_large and no entry
+  const v5 = await publish(H, [{ theme: 'strength', html: '<p>e</p>' }]);
+  await su.query(`insert into public.glossary_words (user_id, theme, term, forms, definition, confidence)
+                  select $1, 'strength', 'w' || i, '[]', 'd', 'sure' from generate_series(1, 2001) i`, [H]);
+  const big = await wget(v5.req, v5.a, 'strength');
+  ok(big.ok === false && big.error === 'too_large' && big.entries === 2001 && !('glossary' in big), 'S1d get: 2 001 entries: too_large, no entry', big);
+  await su.query(`delete from public.glossary_words where user_id = $1 and term <> 'w1'`, [H]);
+  await su.query(`update public.glossary_words set definition = repeat('é', 100000) where user_id = $1`, [H]);
+  const heavy = await wget(v5.req, v5.a, 'strength');
+  ok(heavy.error === 'too_large' && heavy.entries === 1 && heavy.bytes > 200000, 'S1d get: one entry over 200 000 bytes (UTF-8): too_large', heavy);
+  await su.query(`update public.glossary_words set definition = repeat('é', 99000) where user_id = $1`, [H]);
+  const fits = await wget(v5.req, v5.a, 'strength');
+  ok(fits.ok && fits.entries === 1 && fits.bytes <= 200000 && fits.bytes > 198000, 'S1d get: just under the bound: the glossary', { ok: fits.ok, bytes: fits.bytes });
+  // (Codex pass 1 on #166, 3631) the size measured before the list is built: 260 definitions of 1 MiB under 2 000 entries
+  // would make a list past jsonb's limit (256 MiB), an error instead of too_large; a lower bound of the size answers first
+  await su.query(`delete from public.glossary_words where user_id = $1`, [H]);
+  await su.query(`insert into public.glossary_words (user_id, theme, term, forms, definition, confidence)
+                  select $1, 'strength', 'h' || i, '[]', repeat('x', 1048576), 'sure' from generate_series(1, 260) i`, [H]);
+  let huge; try { huge = await wget(v5.req, v5.a, 'strength'); } catch (e) { huge = { thrown: String(e.message).slice(0, 120) }; }
+  ok(huge.ok === false && huge.error === 'too_large' && huge.entries === 260 && huge.bytes >= 260 * 1048576 && !('glossary' in huge),
+    'S1d get: 260 definitions of 1 MiB: too_large from the measure, the list never built (Codex 3631)', huge);
+  await su.query(`delete from public.glossary_words where user_id = $1`, [H]);
+  // (Codex pass 1 on #166, attention 3618) a publish before S1b (wrote_sheets and wrote_themes null), still done and recent:
+  // bad_theme, the answer lot S3 codes against (the notebooks it wrote are not known: none is read); past the window, lease_lost
+  const vOld = await publish(H, [{ theme: 'strength', html: '<p>g</p>' }]);
+  await su.query(`update public.processing_ledger set wrote_sheets = null, wrote_themes = null where attempt = $1`, [vOld.a]);
+  const gOld = await wget(vOld.req, vOld.a, 'strength');
+  ok(gOld.ok === false && gOld.error === 'bad_theme' && JSON.stringify(Object.keys(gOld).sort()) === '["error","ok"]', 'S1d get: a publish before S1b, done and recent: bad_theme (Codex 3618)', gOld);
+  await su.query(`update public.processing_ledger set at = now() - interval '31 minutes' where attempt = $1`, [vOld.a]);
+  ok((await wget(vOld.req, vOld.a, 'strength')).error === 'lease_lost', 'S1d get: a publish before S1b past the window: lease_lost');
+
+  // the cost of a pass that wrote nothing: once per (attempt, notebook), kind glossary, never a video
+  ok((await wcost(v1.req, v1.a, 'strength', { calls: 1 })).error === 'bad_cost' && (await wcost(v1.req, v1.a, 'strength', { usd: -1 })).error === 'bad_cost'
+     && (await wcost(v1.req, v1.a, 'strength', 'nope')).error === 'bad_cost' && (await glRows(v1.a)).length === 0, 'S1d cost without dollars: bad_cost, nothing kept');
+  const ck = await wcost(v1.req, v1.a, 'kite', { usd: 0.4 });
+  ok(ck.error === 'bad_theme' && (await glRows(v1.a)).length === 0, 'S1d cost on a notebook the publish did not write in: bad_theme, nothing kept', ck);
+  const usedBefore = (await su.query('select public.p10_used($1) n', [G])).rows[0].n;
+  const c1 = await wcost(v1.req, v1.a, 'strength', { usd: 0.4, calls: 1, seconds: 30, prompt: 'glossary', reason: 'max_tokens' });
+  const r1 = await glRows(v1.a);
+  ok(c1.ok && c1.kept === true && c1.outcome === 'failed' && r1.length === 1 && r1[0].kind === 'glossary' && r1[0].outcome === 'failed' && r1[0].reason === 'max_tokens'
+     && r1[0].u === 0.4 && !r1[0].counted && r1[0].glossary_of === v1.a && r1[0].answer.error === 'closed',
+    'S1d cost: one glossary row, failed, its reason, its dollars, never counted, glossary_of the attempt', { c1, r1 });
+  ok((await su.query('select public.p10_used($1) n', [G])).rows[0].n === usedBefore, 'S1d cost: no video counted');
+  const c1r = await wcost(v1.req, v1.a, 'strength', { usd: 0.9, reason: 'rejected' });
+  const r1r = await glRows(v1.a);
+  ok(c1r.ok && c1r.kept === false && c1r.replay === true && r1r.length === 1 && r1r[0].u === 0.4 && r1r[0].reason === 'max_tokens', 'S1d cost sent again: replay, not kept twice', { c1r, r1r });
+  // a put after the cost: the key is closed, nothing written, its cost not taken
+  const before = (await su.query(`select count(*)::int n from public.glossary_words where user_id = $1`, [G])).rows[0].n;
+  const t1 = await at(G, v1.slugs[0]);
+  const p1 = await wput(v1.req, v1.a, 'strength', { terms: [term('squat', v1.slugs[0], 'Un squat')], passed: [{ slug: v1.slugs[0], updated_at: t1 }], checked: [{ slug: v1.slugs[0], updated_at: t1 }] }, { usd: 0.3, kind: 'glossary' });
+  const r1p = await glRows(v1.a);
+  ok(p1.ok === false && p1.error === 'closed' && p1.replay === true && (await su.query(`select count(*)::int n from public.glossary_words where user_id = $1`, [G])).rows[0].n === before
+     && r1p.length === 1 && r1p[0].u === 0.4, 'S1d put after a cost of the same key: closed (replayed), nothing written, one cost (0.4, not 0.7)', { p1, r1p });
+  ok(!(await su.query(`select 1 from public.glossary_passes where user_id = $1 and slug = $2`, [G, v1.slugs[0]])).rows.length, 'S1d: the sheet stays to read (the computer\'s pass)');
+  // a cost after a put that was taken: the put's row, not a second cost
+  const t2 = await at(G, v2.slugs[0]);
+  const p2 = await wput(v2.req, v2.a, 'strength', { terms: [term('squat', v2.slugs[0], 'zzz')], passed: [{ slug: v2.slugs[0], updated_at: t2 }], checked: [{ slug: v2.slugs[0], updated_at: t2 }] }, { usd: 0.3 });
+  ok(p2.ok === false && p2.error === 'bad_doc', 'S1d (setup): a pass whose quote is not in the sheet: bad_doc, the key free', p2);
+  const p2b = await wput(v2.req, v2.a, 'strength', { terms: [], passed: [{ slug: v2.slugs[0], updated_at: t2 }], checked: [{ slug: v2.slugs[0], updated_at: t2 }] }, { usd: 0.3 });
+  const c2 = await wcost(v2.req, v2.a, 'strength', { usd: 0.5 });
+  const r2 = (await glRows(v2.a)).filter(x => x.kind === 'glossary');
+  ok(p2b.ok && c2.ok && c2.kept === false && c2.replay === true && c2.outcome === 'published' && r2.length === 1 && r2[0].u === 0.3 && r2[0].outcome === 'published',
+    'S1d cost after an accepted put of the same key: replay, the put\'s cost alone', { c2, r2 });
+  // the other notebook of the same publish: its own key
+  const c2k = await wcost(v2.req, v2.a, 'kite', { usd: 0.2, reason: 'Not Valid!' });
+  const r2b = (await glRows(v2.a)).filter(x => x.kind === 'glossary').sort((a, b) => a.u - b.u);
+  ok(c2k.ok && c2k.kept === true && r2b.length === 2 && r2b[0].u === 0.2 && r2b[0].reason === 'not_sent', 'S1d cost on the publish\'s other notebook: its own row; a reason not [a-z_]: not_sent', r2b);
+  // a put that sent no cost, then the cost: taken once (the late cost of p10_ledger)
+  const v6 = await publish(G, [{ theme: 'strength', html: '<p>f</p>' }]);
+  const t6 = await at(G, v6.slugs[0]);
+  const p6 = await wput(v6.req, v6.a, 'strength', { terms: [], passed: [{ slug: v6.slugs[0], updated_at: t6 }], checked: [{ slug: v6.slugs[0], updated_at: t6 }] }, {});
+  const c6 = await wcost(v6.req, v6.a, 'strength', { usd: 0.25 });
+  const c6b = await wcost(v6.req, v6.a, 'strength', { usd: 0.6 });
+  const r6 = await glRows(v6.a);
+  ok(p6.ok && c6.kept === true && c6b.kept === false && r6.length === 1 && r6[0].u === 0.25 && r6[0].outcome === 'published', 'S1d a put without its cost, then the cost: taken once', { c6, c6b, r6 });
+  // past the window: the cost kept all the same (lost), once
+  const c3 = await wcost(v3.req, v3.a, 'strength', { usd: 0.15 });
+  const r3 = await glRows(v3.a);
+  ok(c3.ok && c3.kept && c3.outcome === 'lost' && r3.length === 1 && r3[0].outcome === 'lost' && r3[0].u === 0.15 && r3[0].answer.error === 'lease_lost',
+    'S1d cost past the window: kept, lost (as a late put\'s cost)', { c3, r3 });
+  const p3 = await wput(v3.req, v3.a, 'strength', { terms: [] }, { usd: 0.2 });
+  ok(p3.error === 'lease_lost' && p3.replay === true && (await glRows(v3.a))[0].u === 0.15, 'S1d then a put of that key: lease_lost replayed, one cost', p3);
+  // a glossary row's id is never an attempt
+  const gid = (await su.query(`select attempt from public.processing_ledger where glossary_of = $1 limit 1`, [v1.a])).rows[0].attempt;
+  ok((await wget(v1.req, gid, 'strength')).error === 'bad_attempt' && (await wcost(v1.req, gid, 'strength', { usd: 1 })).error === 'bad_attempt',
+    'S1d: a glossary row\'s id as the attempt: bad_attempt (get and cost)');
+  const spend = (await su.query(`select sum(usd)::float s from public.processing_ledger where user_id = $1 and kind = 'glossary'`, [G])).rows[0].s;
+  ok(Math.abs(spend - (0.4 + 0.3 + 0.2 + 0.25 + 0.15)) < 1e-9, 'S1d: the costs are in the ledger once each, so in the month\'s spend', spend);
+
+  // at once: a cost holds the key; a put of that key waits, then gets « closed »
+  const v7 = await publish(G, [{ theme: 'strength', html: '<p>Un squat ici.</p>' }]);
+  const t7 = await at(G, v7.slugs[0]);
+  const wk = await conn('authenticator');
+  await wk.query('begin'); await wk.query('set local role reelbook_worker');
+  await wk.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(W)]);
+  const k1 = (await wk.query('select public.worker_glossary_cost($1, $2, $3, $4) as r', [v7.req, v7.a, 'strength', JSON.stringify({ usd: 0.1 })])).rows[0].r;
+  let pDone = false;
+  const pp = wput(v7.req, v7.a, 'strength', { terms: [term('squat', v7.slugs[0], 'Un squat')], passed: [{ slug: v7.slugs[0], updated_at: t7 }], checked: [{ slug: v7.slugs[0], updated_at: t7 }] }, { usd: 0.3 })
+    .then(r => { pDone = true; return r; });
+  await new Promise(res => setTimeout(res, 400));
+  const early = pDone;
+  await wk.query('commit');
+  const k2 = await pp;
+  const r7 = await glRows(v7.a);
+  ok(k1.kept && !early && k2.error === 'closed' && r7.length === 1 && r7[0].u === 0.1 && !(await su.query(`select 1 from public.glossary_words where user_id = $1 and term = 'squat'`, [G])).rows.length,
+    'S1d at once: a put of the key waits for the cost, then gets closed: nothing written, one cost', { k1, k2, early, r7 });
+
+  // the file replayed three times: both still answer, the rows untouched
+  const snap = JSON.stringify(await glRows(v1.a));
+  for (let n = 1; n <= 3; n++) await su.query(schema);
+  ok(JSON.stringify(await glRows(v1.a)) === snap && (await wget(v1.req, v1.a, 'strength')).entries === 6 && (await wcost(v1.req, v1.a, 'strength', { usd: 1 })).replay === true,
+    'S1d: schema.sql replayed 3 times: rows untouched, get and cost still answer');
+  await clean();
+  await su.query(`update public.worker_settings set paused = true`);
+  }
+
   // ---- 15. the role's rights -------------------------------------------------------------------------------------
   const direct = (await su.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and exists (select 1 from aclexplode(p.proacl) a where a.grantee = 'reelbook_worker'::regrole and a.privilege_type = 'EXECUTE') order by 1`)).rows.map(r => r.proname);
-  ok(JSON.stringify(direct) === JSON.stringify(['worker_add_theme', 'worker_claim', 'worker_glossary_put', 'worker_heartbeat', 'worker_holds', 'worker_may_write', 'worker_publish', 'worker_publish_begin', 'worker_settle']),
-    'reelbook_worker: EXECUTE granted on the nine worker_* functions only (S1b: worker_glossary_put)', direct);
+  ok(JSON.stringify(direct) === JSON.stringify(['worker_add_theme', 'worker_claim', 'worker_glossary_cost', 'worker_glossary_get', 'worker_glossary_put', 'worker_heartbeat', 'worker_holds', 'worker_may_write', 'worker_publish', 'worker_publish_begin', 'worker_settle']),
+    'reelbook_worker: EXECUTE granted on the eleven worker_* functions only (S1b: worker_glossary_put; S1d: worker_glossary_get, worker_glossary_cost)', direct);
   const anonExec = (await su.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback', 'glossary_put'))
        and (has_function_privilege('anon', p.oid, 'EXECUTE') or has_function_privilege('service_role', p.oid, 'EXECUTE'))
@@ -1738,7 +1935,7 @@ try {
   ok(svcRead === '42501', 'B18 (1774): service_role reading worker_keys: 42501', svcRead);
   const sd = (await su.query(`select p.proname, p.prosecdef, p.proconfig from pg_proc p where p.pronamespace = 'public'::regnamespace
      and (p.proname like 'worker\\_%' or p.proname like 'p10\\_%' or p.proname in ('served', 'my_processing', 'send_feedback', 'glossary_put'))`)).rows;
-  ok(sd.length === 48 && sd.every(f => f.prosecdef && (f.proconfig || []).includes('search_path=""')), 'all 48 new functions (S1b: eight more, S1c: three): security definer, search_path empty', sd.filter(f => !f.prosecdef || !(f.proconfig || []).includes('search_path=""')).map(f => f.proname).concat([sd.length]));
+  ok(sd.length === 50 && sd.every(f => f.prosecdef && (f.proconfig || []).includes('search_path=""')), 'all 50 new functions (S1b: eight more, S1c: three, S1d: two): security definer, search_path empty', sd.filter(f => !f.prosecdef || !(f.proconfig || []).includes('search_path=""')).map(f => f.proname).concat([sd.length]));
   const mem = (await su.query(`select pg_has_role('authenticator', 'reelbook_worker', 'member') a, pg_has_role('reelbook_worker', 'anon', 'member') b,
      (select rolcanlogin from pg_roles where rolname = 'reelbook_worker') l`)).rows[0];
   ok(mem.a && mem.b && !mem.l, 'role: nologin, granted to authenticator, member of anon', mem);
