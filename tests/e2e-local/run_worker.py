@@ -1,5 +1,6 @@
-"""`server/worker.py once` in mode served, as the service runs it (served.main: the same exit codes), with two changes
-for tests/e2e-local/p10-served.sh only: the media process is tests/e2e-local/fake_media_job.py (no network, no model),
+"""`server/worker.py once` in mode served, as the service runs it (served.main: the same exit codes), with three changes
+for tests/e2e-local/p10-served.sh only: the media process is tests/e2e-local/fake_media_job.py and the glossary pass's
+model process is tests/e2e-local/fake_glossary_job.py (no network, no model; the real `server/glossary.py` runs them),
 and the preflight reads the token file only (no ffmpeg, no Claude key, no media package needed on this machine).
 
     python -I tests/e2e-local/run_worker.py once
@@ -16,6 +17,7 @@ _init = served.Served.__init__
 def _init_fake(self, cfg, api=None):
     _init(self, cfg, api)
     self.media_command = [sys.executable, "-I", str(HERE / "fake_media_job.py")]
+    self.glossary_command = [sys.executable, "-I", str(HERE / "fake_glossary_job.py")]
 
 
 served.Served.__init__ = _init_fake
