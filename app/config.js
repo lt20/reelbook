@@ -11,6 +11,9 @@ window.REELBOOK = {
     blurb: 'Free for now. A paid hosted plan is planned; no setup required.',
     // Where someone stuck on the email code can write (mailto:…, https:… or a plain address). Empty: no link (L41).
     contact: 'contact@reelbook.si',
+    // The hosted service's privacy note (docs/privacy.md, public repo): Settings › Reelbook and the sign-up and waiting-list
+    // forms link to it, on this backend only (an own backend is not covered by it). Empty: no link.
+    privacy: 'https://github.com/lt20/reelbook/blob/main/docs/privacy.md',
     // false: this backend cannot send email yet, so « Forgot your password? » is not offered on it. Nothing else depends on it (L41b).
     mailReady: true,
     // Cloudflare Turnstile site key (public) for this backend's sign-up, sign-in, resend and forgot password (L42b).
