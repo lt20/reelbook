@@ -2124,6 +2124,12 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     <section class="panel" id="shortcut-section" aria-labelledby="shortcut-h" hidden>
       <h2 class="vh" id="shortcut-h">iPhone shortcut</h2>
       <p class="hint">Send a video to your queue from the Share Sheet of Instagram, TikTok, YouTube or Safari, without opening Reelbook. The shortcut uses a key that can add links to your queue, nothing else.</p>
+      <!-- With the iCloud link: how the key reaches the shortcut, read before the tap (the tap leaves the page) -->
+      <ol class="sc-steps" id="shortcut-how" hidden>
+        <li>Tap <b>Add the shortcut</b>. Reelbook makes your key and copies it for you: you never type it.</li>
+        <li>The Shortcuts app opens. Follow its setup: when it asks for your key, touch the field, tap <b>Paste</b>, then add the shortcut.</li>
+        <li>In Instagram or TikTok: Share › <b>Add to Reelbook</b>.</li>
+      </ol>
       <div id="shortcut-none">
         <label for="shortcut-label">Name of the key</label>
         <div class="addrow"><input id="shortcut-label" type="text" maxlength="60" autocomplete="off" placeholder="iPhone"><button class="btn" type="button" id="shortcut-create">Create a key</button></div>
@@ -2131,6 +2137,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
       <div id="shortcut-active" hidden>
         <p id="shortcut-info"></p>
         <div class="actions"><button class="btn ghost sm" type="button" id="shortcut-revoke">Revoke the key</button></div>
+        <p class="hint" id="shortcut-lost" hidden>Lost your key, or setting up a new iPhone? A key is shown only once: revoke this one, then tap <b>Add the shortcut</b> to make a new one.</p>
       </div>
       <div id="shortcut-new" hidden>
         <p><b>Copy the key now: it is shown only once.</b></p>
@@ -7539,6 +7546,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
     $('shortcut-create').textContent = ic ? 'Add the shortcut' : 'Create a key';
     $('shortcut-add').hidden = !ic || $('shortcut-new').hidden;
     $('shortcut-diy-sum').hidden = !ic;
+    $('shortcut-how').hidden = !ic; $('shortcut-lost').hidden = !ic;
     if (scFolded !== ic) { scFolded = ic; $('shortcut-diy').open = !ic; } // set once per mode: a fold the person opened stays open
   };
   let scFolded = null;

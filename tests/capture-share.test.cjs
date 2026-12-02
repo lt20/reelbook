@@ -298,6 +298,8 @@ test('iCloud link empty: « Create a key », the steps open, no copy and no navi
   assert.equal(page.element('shortcut-create').textContent, 'Create a key');
   assert.equal(page.element('shortcut-diy').open, true);
   assert.equal(page.element('shortcut-diy-sum').hidden, true, 'no « Build it yourself » fold');
+  assert.equal(page.element('shortcut-how').hidden, true, 'no « how the key gets there » without the link');
+  assert.equal(page.element('shortcut-lost').hidden, true);
   await page.fire('shortcut-create'); await settle();
   assert.equal(keyMade(page).length, 1);
   assert.match(page.element('shortcut-token').textContent, /^Bearer rb_[0-9a-f]{64}$/);
@@ -311,6 +313,12 @@ test('iCloud link set: « Add the shortcut » makes the key, copies it, then ope
   assert.equal(page.element('shortcut-create').textContent, 'Add the shortcut');
   assert.equal(page.element('shortcut-diy').open, false);
   assert.equal(page.element('shortcut-diy-sum').hidden, false);
+  // read before the tap, which leaves the page: the key is made and copied, the person only pastes it
+  assert.equal(page.element('shortcut-how').hidden, false);
+  const html = fs.readFileSync(path.join(__dirname, '../app/index.html'), 'utf8');
+  assert.match(html, /<ol class="sc-steps" id="shortcut-how" hidden>[\s\S]*?makes your key and copies it for you: you never type it[\s\S]*?tap <b>Paste<\/b>[\s\S]*?<\/ol>/);
+  assert.equal(page.element('shortcut-lost').hidden, false);
+  assert.match(html, /id="shortcut-lost" hidden>[^<]*A key is shown only once: revoke this one, then tap <b>Add the shortcut<\/b>/);
   await page.fire('shortcut-create'); await settle();
   assert.equal(keyMade(page).length, 1);
   const key = page.element('shortcut-token').textContent;
@@ -406,4 +414,5 @@ test('iCloud link set, own Supabase: the published shortcut calls the hosted bac
   assert.equal(page.element('shortcut-create').textContent, 'Create a key');
   assert.equal(page.element('shortcut-diy').open, true);
   assert.equal(page.element('shortcut-diy-sum').hidden, true);
+  assert.equal(page.element('shortcut-how').hidden, true);
 });

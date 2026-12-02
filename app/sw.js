@@ -12,7 +12,7 @@
 //   the new one with every listed file: meanwhile a demo file the new cache lacks offline comes from the old one
 //   (the whole old demo, coherent), so an updated device does not lose its offline demo (L37).
 // Data (rows) never goes through here: the app keeps its own last catalogue (IndexedDB, per user).
-const VERSION = 'rb-shell-84';
+const VERSION = 'rb-shell-85';
 const PHOTOS = 'rb-photos-1', PHOTO_MAX = 300, DEMO = 'rb-demo-2';
 const SHELL = ['./', './index.html', './config.js?v=15', './sessions.js?v=19', './sheet.js?v=10', './landing.js?v=17', './card.js?v=3', './vendor/supabase.js?v=2', './manifest.webmanifest',
   './fonts/barlow-condensed-600-latin.woff2', './fonts/barlow-condensed-700-latin.woff2', './fonts/source-sans-3-latin.woff2',
