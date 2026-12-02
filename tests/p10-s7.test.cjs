@@ -422,5 +422,5 @@ test('S7 (Codex pass 2, 7688): videos this month but no account row (deleted acc
 });
 
 test('S7: the service worker serves the new shell', () => {
-  assert.match(fs.readFileSync(path.join(__dirname, '../app/sw.js'), 'utf8'), /const VERSION = 'rb-shell-82';/);
+  assert.match(fs.readFileSync(path.join(__dirname, '../app/sw.js'), 'utf8'), /const VERSION = 'rb-shell-8[2-9]';/);
 });

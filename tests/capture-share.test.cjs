@@ -271,11 +271,18 @@ test('install card: Android says install, then share; a computer keeps its line'
 // ---------- the iPhone shortcut's iCloud link ----------
 
 // R9's harness convention: `source` changes the app's script before it runs.
+// The published link (2 Dec 2026) is replaced by the case's own value, '' for « no link ».
+const ICLOUD_CONST = /const SHORTCUT_ICLOUD_URL = '([^']*)';/g;
 const withIcloud = url => src => {
-  const from = "const SHORTCUT_ICLOUD_URL = '';";
-  assert.equal(src.split(from).length, 2, 'the constant is in the script once, empty');
-  return src.replace(from, `const SHORTCUT_ICLOUD_URL = '${url}';`);
+  assert.equal((src.match(ICLOUD_CONST) || []).length, 1, 'the constant is in the script once');
+  return src.replace(ICLOUD_CONST, `const SHORTCUT_ICLOUD_URL = '${url}';`);
 };
+
+test('the published iCloud link is a Shortcuts link', () => {
+  const m = /const SHORTCUT_ICLOUD_URL = '([^']*)';/.exec(fs.readFileSync(path.join(__dirname, '../app/index.html'), 'utf8'));
+  assert.ok(m);
+  assert.match(m[1], /^https:\/\/www\.icloud\.com\/shortcuts\/[0-9a-f]{32}$/);
+});
 const settings = async ({source = null, remembered = {mode: 'hosted'}, url = hostedUrl, clipboard = null, globals = {}} = {}) => {
   const writes = [];
   const nav = {userAgent: IPHONE, maxTouchPoints: 5, clipboard: clipboard || {async writeText(t) { writes.push(t); }}};
@@ -285,8 +292,8 @@ const settings = async ({source = null, remembered = {mode: 'hosted'}, url = hos
 };
 const keyMade = page => page.clients[0].calls.filter(c => c[0] === 'insert' && c[1] === 'capture_tokens');
 
-test('iCloud link empty (today): « Create a key », the steps open, no copy and no navigation', async () => {
-  const {page, writes} = await settings();
+test('iCloud link empty: « Create a key », the steps open, no copy and no navigation', async () => {
+  const {page, writes} = await settings({source: withIcloud('')});
   assert.equal(page.element('shortcut-section').hidden, false);
   assert.equal(page.element('shortcut-create').textContent, 'Create a key');
   assert.equal(page.element('shortcut-diy').open, true);

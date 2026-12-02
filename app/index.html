@@ -7506,7 +7506,7 @@ html[lang="fr"] #intro .lp-l2>[lang="en"],html[lang="en"] #intro .lp-l2>[lang="f
   // Empty: Settings shows the steps to build it, as before. Set: « Add the shortcut » makes a key if none is on screen,
   // copies it, then opens this link; the steps fold under « Build it yourself ». The published shortcut calls the
   // hosted backend's add-link, so an own Supabase keeps the steps.
-  const SHORTCUT_ICLOUD_URL = '';
+  const SHORTCUT_ICLOUD_URL = 'https://www.icloud.com/shortcuts/3de5e316f54443c4b3e6f10be7c482dd';
   const scIcloud = () => !!SHORTCUT_ICLOUD_URL && !!backend && backend.mode === 'hosted';
   const hex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
   const webCrypto = () => { const c = typeof crypto !== 'undefined' ? crypto : null; return c && c.getRandomValues && c.subtle ? c : null; };
